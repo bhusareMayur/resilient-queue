@@ -4,7 +4,198 @@ import type { Redis, Cluster, RedisOptions, ClusterOptions, ClusterNode } from "
 /**
  * Lifecycle states of a job.
  */
-export type JobState = "waiting" | "active" | "delayed" | "completed" | "failed";
+export type JobState =
+  | "waiting"
+  | "active"
+  | "delayed"
+  | "waiting-children"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+/**
+ * Named priority tiers mapped to numeric priorities (critical=10, high=8, normal=5, medium=5, low=2).
+ */
+export type PriorityTier = "critical" | "high" | "normal" | "medium" | "low";
+
+/**
+ * Priority value: numeric priority (0–9999, higher runs first) or named tier.
+ */
+export type JobPriority = number | PriorityTier;
+
+/**
+ * Distributed rate limiter configuration (sliding window in Lua).
+ */
+export interface RateLimiterOptions<T = any> {
+  /**
+   * Maximum number of jobs allowed within the duration window.
+   */
+  max: number;
+
+  /**
+   * Sliding window duration in milliseconds.
+   */
+  duration: number;
+
+  /**
+   * Optional key selector for per-tenant / per-API-key rate limits.
+   * When omitted, the rate limit applies queue-wide.
+   */
+  groupKey?: (job: Job<T>) => string | number | null | undefined | Promise<string | number | null | undefined>;
+}
+
+/**
+ * Smart deduplication configuration extending idempotencyKey.
+ */
+export interface DeduplicationOptions {
+  /**
+   * Unique deduplication key.
+   */
+  key: string;
+
+  /**
+   * Deduplication mode:
+   * - "drop" (default): Keep existing job and return its ID.
+   * - "debounce": Push delayed execution window forward when a new event arrives.
+   * - "replace": Remove pending waiting/delayed job and enqueue the new job.
+   */
+  mode?: "drop" | "debounce" | "replace";
+
+  /**
+   * Delay in milliseconds for debounce mode (or fallback delay).
+   */
+  delay?: number;
+
+  /**
+   * Optional TTL in seconds for the deduplication key in Redis.
+   */
+  ttlSeconds?: number | null;
+
+  /**
+   * Release the deduplication key immediately once the job completes.
+   */
+  unlockOnComplete?: boolean;
+}
+
+/**
+ * Repeat / cron schedule configuration.
+ */
+export interface RepeatOptions {
+  /**
+   * Fixed repeat interval in milliseconds (mutually exclusive with `cron`).
+   */
+  every?: number;
+
+  /**
+   * Standard 5-field cron expression (e.g. "0 * * * *") or macro ("@hourly", "@daily", etc.).
+   */
+  cron?: string;
+
+  /**
+   * Optional explicit repeat key used in deterministic idempotency keys (`repeat:<key>:<epoch>`).
+   */
+  key?: string;
+
+  /**
+   * Maximum total number of executions before stopping.
+   */
+  limit?: number;
+
+  /**
+   * Earliest start Date or timestamp in milliseconds.
+   */
+  startDate?: Date | number;
+
+  /**
+   * Optional end Date or timestamp in milliseconds after which repeating stops.
+   */
+  endDate?: Date | number;
+
+  /**
+   * Schedule the first run immediately instead of waiting one interval/tick.
+   */
+  immediately?: boolean;
+
+  /**
+   * Timezone mode for cron evaluation ("UTC" or local).
+   */
+  tz?: "UTC" | "local";
+
+  /**
+   * TTL in seconds for each tick's deterministic idempotency key.
+   */
+  ttlSeconds?: number;
+}
+
+/**
+ * Flow node specification for `enqueueFlow()`.
+ */
+export interface FlowJobSpec<T = any> extends EnqueueOptions {
+  /**
+   * Job payload data.
+   */
+  data: T;
+
+  /**
+   * Optional child jobs that must complete before this parent job becomes eligible.
+   */
+  children?: FlowJobSpec<any>[];
+
+  /**
+   * Optional enqueue options object overriding flat properties.
+   */
+  options?: EnqueueOptions;
+
+  /**
+   * Alias for options.
+   */
+  opts?: EnqueueOptions;
+}
+
+/**
+ * Result tree returned by `enqueueFlow()`.
+ */
+export interface FlowJobResult {
+  id: string;
+  jobId: string;
+  children: FlowJobResult[];
+}
+
+/**
+ * Options for graceful shutdown in `stop()` and `close()`.
+ */
+export interface ShutdownOptions {
+  /**
+   * Maximum time in milliseconds to wait for active jobs before aborting their signals.
+   * @default 10000
+   */
+  timeoutMs?: number | null;
+}
+
+/**
+ * Options for reading bounded job logs via `getJobLogs()`.
+ */
+export interface GetJobLogsOptions {
+  start?: number;
+  end?: number;
+}
+
+/**
+ * Options for batch worker processing via `processBatch()`.
+ */
+export interface ProcessBatchOptions<T = any> extends ProcessOptions<T> {
+  /**
+   * Maximum number of jobs delivered in each batch.
+   * @default 10
+   */
+  batchSize?: number;
+
+  /**
+   * Maximum milliseconds to wait to fill a partial batch before dispatching.
+   * @default 250
+   */
+  maxWaitMs?: number;
+}
 
 /**
  * Retention policy configuration for completed or failed jobs.
@@ -102,6 +293,71 @@ export interface Job<T = any> {
    * @param progress Progress percentage between 0 and 100.
    */
   updateProgress?: (progress: number) => Promise<void>;
+
+  /**
+   * Appends a log line to the job's bounded Redis log list (RPUSH + LTRIM).
+   */
+  log?: (message: string | any) => Promise<void>;
+
+  /**
+   * Bounded list of log lines persisted for this job.
+   */
+  logs?: string[];
+
+  /**
+   * Retrieves completed return values of child jobs (keyed by child job ID) for flow parents.
+   */
+  getChildrenValues?: () => Promise<Record<string, any>>;
+
+  /**
+   * Numeric priority assigned to this job (if prioritized).
+   */
+  priority?: number;
+
+  /**
+   * Fair-queuing tenant/group identifier (if grouped).
+   */
+  group?: string;
+
+  /**
+   * List of dependency job IDs this job waited/waits on.
+   */
+  dependsOn?: string[];
+
+  /**
+   * Parent flow job ID if created via enqueueFlow().
+   */
+  parentId?: string;
+
+  /**
+   * Whether idempotency key is released immediately upon completion.
+   */
+  unlockOnComplete?: boolean;
+
+  /**
+   * Repeatable job schedule key (if repeatable).
+   */
+  repeatKey?: string;
+
+  /**
+   * Scheduled epoch timestamp (ms) for this repeatable occurrence.
+   */
+  repeatEpoch?: number;
+
+  /**
+   * Whether cancellation was requested or completed for this job.
+   */
+  isCancelled?: boolean;
+
+  /**
+   * Unix timestamp (in milliseconds) when the job was cancelled.
+   */
+  cancelledAt?: number;
+
+  /**
+   * Optional reason recorded when the job was cancelled.
+   */
+  cancellationReason?: string;
 
   /**
    * Optional idempotency key supplied during enqueue.
@@ -457,6 +713,17 @@ export interface QueueOptions {
    * Default retention policy for failed jobs (true to remove immediately, count number, or { age, count } object).
    */
   removeOnFail?: RetentionOption;
+
+  /**
+   * Optional distributed rate limiter configuration (queue-wide or keyed).
+   */
+  rateLimiter?: RateLimiterOptions;
+
+  /**
+   * Maximum number of log entries retained per job via `job.log()`.
+   * @default 100
+   */
+  maxLogEntries?: number;
 }
 
 /**
@@ -557,6 +824,41 @@ export interface EnqueueOptions {
    * Retention policy for when this job fails (overrides queue default).
    */
   removeOnFail?: RetentionOption;
+
+  /**
+   * Priority (number 0–9999 or named tier: "critical" | "high" | "normal" | "medium" | "low").
+   */
+  priority?: JobPriority;
+
+  /**
+   * Tenant or group identifier for fair round-robin multi-tenant scheduling.
+   */
+  group?: string;
+
+  /**
+   * Job IDs that must complete before this job is released to run.
+   */
+  dependsOn?: string[];
+
+  /**
+   * Fail parent if this child fails permanently.
+   */
+  failParentOnFailure?: boolean;
+
+  /**
+   * Smart deduplication configuration ({ key, mode, delay, ttlSeconds, unlockOnComplete }).
+   */
+  deduplication?: DeduplicationOptions;
+
+  /**
+   * Release idempotencyKey immediately upon job completion rather than waiting for ttlSeconds.
+   */
+  unlockOnComplete?: boolean;
+
+  /**
+   * Repeatable or cron schedule configuration.
+   */
+  repeat?: RepeatOptions;
 }
 
 /**
@@ -582,7 +884,7 @@ export interface EnqueueManyItem<T = any> extends EnqueueOptions {
 /**
  * Options for worker job processing.
  */
-export interface ProcessOptions {
+export interface ProcessOptions<T = any> {
   /**
    * Maximum number of jobs to process concurrently in this worker instance.
    * @default 1
@@ -634,6 +936,11 @@ export interface ProcessOptions {
    * Worker-level jitter flag overriding the queue default.
    */
   jitter?: boolean;
+
+  /**
+   * Worker-level distributed rate limiter overriding the queue default.
+   */
+  rateLimiter?: RateLimiterOptions<T>;
 }
 
 /**
@@ -725,7 +1032,12 @@ export interface RetryAllDLQOptions {
  * interrupt external side-effects already in progress. Handlers can inspect `job.signal`
  * or pass it to abort-aware APIs (such as `fetch`) to be notified immediately upon lease loss.
  */
-export type JobHandler<T = any> = (job: Job<T>) => Promise<void> | void;
+export type JobHandler<T = any> = (job: Job<T>) => Promise<any> | any;
+
+/**
+ * Batch handler function invoked with an array of dequeued jobs in `processBatch()`.
+ */
+export type BatchJobHandler<T = any> = (jobs: Job<T>[]) => Promise<any> | any;
 
 /**
  * Event signatures for ResilientQueue lifecycle events.
@@ -775,6 +1087,21 @@ export interface ResilientQueueEvents<T = any> {
    * Emitted when queue consumption is resumed.
    */
   resumed: () => void;
+
+  /**
+   * Emitted when a job appends a streaming log line via `job.log()`.
+   */
+  log: (job: Job<T>, message: string) => void;
+
+  /**
+   * Emitted when a job is cancelled via `queue.cancelJob()`.
+   */
+  cancelled: (job: Partial<Job<T>> & { id: string }) => void;
+
+  /**
+   * Emitted when consumption or a job is deferred due to distributed rate limiting.
+   */
+  rateLimited: (info: { scope: "queue" | "key"; waitMs: number; key?: string; job?: Job<T> }) => void;
 }
 
 /**
@@ -851,17 +1178,54 @@ export class ResilientQueue extends EventEmitter {
    * @param handler Async function to process each job.
    * @param options Processing configuration including concurrency.
    */
-  process<T = any>(handler: JobHandler<T>, options?: ProcessOptions): Promise<void>;
+  process<T = any>(handler: JobHandler<T>, options?: ProcessOptions<T>): Promise<void>;
 
   /**
-   * Stops the worker polling loop and waits for currently active in-flight jobs to finish.
+   * Starts batch worker processing, delivering arrays of up to `batchSize` jobs
+   * to the handler, waiting up to `maxWaitMs` to fill partial batches.
    */
-  stop(): Promise<void>;
+  processBatch<T = any>(handler: BatchJobHandler<T>, options?: ProcessBatchOptions<T>): Promise<void>;
 
   /**
-   * Stops worker processing and gracefully closes Redis connections.
+   * Atomically enqueues a parent-child DAG flow where parents wait in "waiting-children"
+   * until all their children complete.
    */
-  close(): Promise<void>;
+  enqueueFlow<T = any>(flowSpec: FlowJobSpec<T>): Promise<FlowJobResult>;
+
+  /**
+   * Stops the worker polling loop and waits for active jobs up to `timeoutMs` (default 10000ms).
+   */
+  stop(options?: ShutdownOptions): Promise<void>;
+
+  /**
+   * Stops worker processing and gracefully closes Redis connections within `timeoutMs`.
+   */
+  close(options?: ShutdownOptions): Promise<void>;
+
+  /**
+   * Cancels a waiting, delayed, waiting-children, or active job.
+   */
+  cancelJob(id: string, reason?: string): Promise<boolean>;
+
+  /**
+   * Retrieves bounded streaming log entries for a job.
+   */
+  getJobLogs(id: string, options?: GetJobLogsOptions): Promise<string[]>;
+
+  /**
+   * Retrieves completed child results map for a parent flow job.
+   */
+  getChildrenValues(id: string): Promise<Record<string, any>>;
+
+  /**
+   * Returns all registered repeatable/cron job schedules.
+   */
+  getRepeatableJobs(): Promise<any[]>;
+
+  /**
+   * Unregisters a repeatable/cron job schedule by repeatKey.
+   */
+  removeRepeatable(repeatKey: string): Promise<boolean>;
 
   /**
    * Retrieves a paginated list of failed jobs from the Dead-Letter Queue (DLQ).
@@ -979,4 +1343,11 @@ export class JobTimeoutError extends RetryableError {
   timeoutMs?: number | null;
 
   constructor(message?: string, timeoutMs?: number | null);
+}
+
+/**
+ * Error indicating that a job was cancelled via `queue.cancelJob()`.
+ */
+export class JobCancelledError extends Error {
+  constructor(message?: string);
 }

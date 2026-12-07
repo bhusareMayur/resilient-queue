@@ -43,7 +43,7 @@ const SCHEDULE_RETRY_SPEC = {
 };
 
 const PROMOTE_DUE_RETRIES_SPEC = {
-  numberOfKeys: 2,
+  numberOfKeys: 3,
   lua: `
     local destTypeTable = redis.call('TYPE', KEYS[2])
     local destinationType = type(destTypeTable) == 'table' and destTypeTable.ok or destTypeTable
@@ -59,6 +59,10 @@ const PROMOTE_DUE_RETRIES_SPEC = {
         redis.call('RPUSH', KEYS[2], id)
         table.insert(promotedIds, id)
       end
+    end
+
+    if #promotedIds > 0 and KEYS[3] and KEYS[3] ~= '' and redis.call('LLEN', KEYS[3]) == 0 then
+      redis.call('RPUSH', KEYS[3], '1')
     end
 
     local nextScore = false
@@ -77,19 +81,73 @@ const PROMOTE_DUE_RETRIES_SPEC = {
 
 const MARK_WAITING_BATCH_SPEC = {
   lua: `
-    for i = 1, #KEYS do
-      if redis.call('HGET', KEYS[i], 'state') == 'delayed' then
-        redis.call('HSET', KEYS[i], 'state', 'waiting')
+    local mainKey = KEYS[1]
+    local priorityKey = KEYS[2]
+    local seqKey = KEYS[3]
+    local grouped = {}
+
+    for i = 1, #ARGV do
+      local id = ARGV[i]
+      local jobKey = KEYS[3 + i]
+      if redis.call('HGET', jobKey, 'state') == 'delayed' then
+        redis.call('HSET', jobKey, 'state', 'waiting')
+      end
+      local meta = redis.call('HMGET', jobKey, 'priority', 'group')
+      local priorityVal = tonumber(meta[1])
+      local groupVal = meta[2]
+      if groupVal and groupVal ~= '' then
+        table.insert(grouped, { id, groupVal, priorityVal or 5 })
+      elseif priorityVal then
+        if redis.call('LREM', mainKey, 1, id) > 0 then
+          local seq = redis.call('INCR', seqKey)
+          local pScale = 10000000000
+          local score = (10000 - priorityVal) * pScale + (seq % pScale)
+          redis.call('ZADD', priorityKey, score, id)
+        end
       end
     end
-    return #KEYS
+    return grouped
+  `
+};
+
+const ROUTE_PROMOTED_GROUP_SPEC = {
+  numberOfKeys: 7,
+  lua: `
+    local mainKey = KEYS[1]
+    local groupKey = KEYS[2]
+    local groupsListKey = KEYS[3]
+    local groupsSetKey = KEYS[4]
+    local groupsWaitingKey = KEYS[5]
+    local seqKey = KEYS[6]
+    local notifyKey = KEYS[7]
+
+    local id = ARGV[1]
+    local groupId = ARGV[2]
+    local priority = tonumber(ARGV[3]) or 5
+
+    if redis.call('LREM', mainKey, 1, id) > 0 then
+      local seq = redis.call('INCR', seqKey)
+      local pScale = 10000000000
+      local score = (10000 - priority) * pScale + (seq % pScale)
+      redis.call('ZADD', groupKey, score, id)
+      redis.call('INCR', groupsWaitingKey)
+      if redis.call('SADD', groupsSetKey, groupId) == 1 then
+        redis.call('RPUSH', groupsListKey, groupId)
+      end
+      if notifyKey and notifyKey ~= '' and redis.call('LLEN', notifyKey) == 0 then
+        redis.call('RPUSH', notifyKey, '1')
+      end
+      return 1
+    end
+    return 0
   `
 };
 
 const LUA_COMMANDS = {
   rqScheduleRetry: SCHEDULE_RETRY_SPEC,
   rqPromoteDueRetries: PROMOTE_DUE_RETRIES_SPEC,
-  rqMarkWaitingBatch: MARK_WAITING_BATCH_SPEC
+  rqMarkWaitingBatch: MARK_WAITING_BATCH_SPEC,
+  rqRoutePromotedGroup: ROUTE_PROMOTED_GROUP_SPEC
 };
 
 function validateDelaysArray(delays) {
@@ -485,12 +543,18 @@ class RetryManager {
   async promoteDueRetriesWithMeta() {
     const delayedQueueKey = `${this.keyPrefix}:delayed`;
     const mainQueueKey = `${this.keyPrefix}:main`;
+    const priorityQueueKey = `${this.keyPrefix}:priority`;
+    const seqKey = `${this.keyPrefix}:seq`;
+    const groupsKey = `${this.keyPrefix}:groups`;
+    const groupsSetKey = `${this.keyPrefix}:groups_set`;
+    const groupsWaitingKey = `${this.keyPrefix}:groups_waiting`;
+    const notifyKey = `${this.keyPrefix}:notify`;
 
     const result = await execLua(
       this.redis,
       "rqPromoteDueRetries",
       PROMOTE_DUE_RETRIES_SPEC,
-      [delayedQueueKey, mainQueueKey],
+      [delayedQueueKey, mainQueueKey, notifyKey],
       [Date.now(), PROMOTE_BATCH_SIZE]
     );
 
@@ -509,13 +573,35 @@ class RetryManager {
 
     if (promotedIds.length > 0 && this.jobStateManager) {
       const jobKeys = promotedIds.map((id) => this.jobStateManager.jobKey(id));
-      await execLua(
+      const grouped = await execLua(
         this.redis,
         "rqMarkWaitingBatch",
         MARK_WAITING_BATCH_SPEC,
-        jobKeys,
-        []
+        [mainQueueKey, priorityQueueKey, seqKey, ...jobKeys],
+        promotedIds
       );
+
+      if (Array.isArray(grouped) && grouped.length > 0) {
+        for (const entry of grouped) {
+          if (!Array.isArray(entry) || entry.length < 3) continue;
+          const [id, groupId, priority] = entry;
+          await execLua(
+            this.redis,
+            "rqRoutePromotedGroup",
+            ROUTE_PROMOTED_GROUP_SPEC,
+            [
+              mainQueueKey,
+              `${this.keyPrefix}:group:${groupId}`,
+              groupsKey,
+              groupsSetKey,
+              groupsWaitingKey,
+              seqKey,
+              notifyKey
+            ],
+            [id, groupId, priority]
+          );
+        }
+      }
     }
 
     return {

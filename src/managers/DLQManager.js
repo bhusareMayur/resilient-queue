@@ -2,7 +2,7 @@ const { registerCommands, execLua } = require("../redis/LuaScripts");
 const JobStateManager = require("./JobStateManager");
 
 const RETRY_SINGLE_SPEC = {
-  numberOfKeys: 5,
+  numberOfKeys: 6,
   lua: `
     local destTypeTable = redis.call('TYPE', KEYS[2])
     local destinationType = type(destTypeTable) == 'table' and destTypeTable.ok or destTypeTable
@@ -15,6 +15,7 @@ const RETRY_SINGLE_SPEC = {
     local metaKey = KEYS[3]
     local jobKey = KEYS[4]
     local failedKey = KEYS[5]
+    local notifyKey = KEYS[6]
     local targetId = ARGV[1]
 
     if not targetId or targetId == '' then
@@ -24,6 +25,9 @@ const RETRY_SINGLE_SPEC = {
     local removed = redis.call('LREM', dlqKey, 1, targetId)
     if removed > 0 then
       redis.call('RPUSH', mainKey, targetId)
+      if notifyKey and notifyKey ~= '' and redis.call('LLEN', notifyKey) == 0 then
+        redis.call('RPUSH', notifyKey, '1')
+      end
       redis.call('HDEL', metaKey, targetId)
       redis.call('ZREM', failedKey, targetId)
       if redis.call('EXISTS', jobKey) == 1 then
@@ -50,6 +54,7 @@ const RETRY_BATCH_SPEC = {
     local mainKey = KEYS[2]
     local metaKey = KEYS[3]
     local failedKey = KEYS[4]
+    local notifyKey = KEYS[5]
     local count = 0
 
     for i = 1, #ARGV do
@@ -59,7 +64,7 @@ const RETRY_BATCH_SPEC = {
         redis.call('RPUSH', mainKey, targetId)
         redis.call('HDEL', metaKey, targetId)
         redis.call('ZREM', failedKey, targetId)
-        local jobKey = KEYS[4 + i]
+        local jobKey = KEYS[5 + i]
         if redis.call('EXISTS', jobKey) == 1 then
           redis.call('HSET', jobKey, 'state', 'waiting', 'attempt', '0', 'stalledCount', '0', 'progress', '0')
           redis.call('HDEL', jobKey, 'failedAt', 'failureReason', 'lastError', 'retriedAt', 'lastStalledAt', 'lockToken')
@@ -69,17 +74,23 @@ const RETRY_BATCH_SPEC = {
       end
     end
 
+    if count > 0 and notifyKey and notifyKey ~= '' and redis.call('LLEN', notifyKey) == 0 then
+      redis.call('RPUSH', notifyKey, '1')
+    end
+
     return count
   `
 };
 
 const REMOVE_JOB_SPEC = {
-  numberOfKeys: 4,
+  numberOfKeys: 6,
   lua: `
     local dlqKey = KEYS[1]
     local metaKey = KEYS[2]
     local jobKey = KEYS[3]
     local failedKey = KEYS[4]
+    local logsKey = KEYS[5]
+    local childrenResultsKey = KEYS[6]
     local targetId = ARGV[1]
 
     if not targetId or targetId == '' then
@@ -89,7 +100,7 @@ const REMOVE_JOB_SPEC = {
     local removed = redis.call('LREM', dlqKey, 1, targetId)
     if removed > 0 then
       redis.call('HDEL', metaKey, targetId)
-      redis.call('DEL', jobKey)
+      redis.call('DEL', jobKey, logsKey, childrenResultsKey)
       redis.call('ZREM', failedKey, targetId)
       return 1
     end
@@ -112,7 +123,8 @@ const PURGE_BATCH_SPEC = {
       purged = purged + removed
       redis.call('HDEL', metaKey, id)
       redis.call('ZREM', failedKey, id)
-      redis.call('DEL', KEYS[3 + i])
+      local baseIdx = 3 + ((i - 1) * 3)
+      redis.call('DEL', KEYS[baseIdx + 1], KEYS[baseIdx + 2], KEYS[baseIdx + 3])
     end
 
     for j = validCount + 2, #ARGV do
@@ -169,6 +181,7 @@ class DLQManager {
     this.jobStateManager = opts?.jobStateManager || null;
     this.dlqKey = `${this.keyPrefix}:dlq`;
     this.mainQueueKey = `${this.keyPrefix}:main`;
+    this.notifyKey = `${this.keyPrefix}:notify`;
     this.stalledMetaKey = `${this.keyPrefix}:stalled_meta`;
     this.failedKey = `${this.keyPrefix}:failed`;
 
@@ -179,6 +192,18 @@ class DLQManager {
     return this.jobStateManager
       ? this.jobStateManager.jobKey(jobId)
       : `${this.keyPrefix}:job:${jobId}`;
+  }
+
+  _logsKey(jobId) {
+    return this.jobStateManager
+      ? this.jobStateManager.jobLogsKey(jobId)
+      : `${this.keyPrefix}:job:${jobId}:logs`;
+  }
+
+  _childrenResultsKey(jobId) {
+    return this.jobStateManager
+      ? this.jobStateManager.jobChildrenResultsKey(jobId)
+      : `${this.keyPrefix}:job:${jobId}:children_results`;
   }
 
   /**
@@ -407,7 +432,8 @@ class DLQManager {
         this.mainQueueKey,
         this.stalledMetaKey,
         this._jobKey(targetId),
-        this.failedKey
+        this.failedKey,
+        this.notifyKey
       ],
       [targetId]
     );
@@ -468,6 +494,7 @@ class DLQManager {
         this.mainQueueKey,
         this.stalledMetaKey,
         this.failedKey,
+        this.notifyKey,
         ...chunk.map((id) => this._jobKey(id))
       ];
       const count = await execLua(
@@ -500,7 +527,9 @@ class DLQManager {
         this.dlqKey,
         this.stalledMetaKey,
         this._jobKey(targetId),
-        this.failedKey
+        this.failedKey,
+        this._logsKey(targetId),
+        this._childrenResultsKey(targetId)
       ],
       [targetId]
     );
@@ -545,7 +574,11 @@ class DLQManager {
         this.dlqKey,
         this.stalledMetaKey,
         this.failedKey,
-        ...uniqueValidIds.map((id) => this._jobKey(id))
+        ...uniqueValidIds.flatMap((id) => [
+          this._jobKey(id),
+          this._logsKey(id),
+          this._childrenResultsKey(id)
+        ])
       ];
       const args = [uniqueValidIds.length, ...uniqueValidIds, ...rawExtras];
 

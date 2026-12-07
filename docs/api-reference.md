@@ -10,10 +10,17 @@ This document provides a comprehensive reference for all exported classes, metho
 - [Class: ResilientQueue](#class-resilientqueue)
   - [constructor(options)](#constructoroptions)
   - [queue.enqueue(data, [options])](#queueenqueuedata-options)
+  - [queue.enqueueFlow(flowSpec)](#queueenqueueflowflowspec)
   - [queue.process(handler, [options])](#queueprocesshandler-options)
-  - [queue.stop()](#queuestop)
-  - [queue.close()](#queueclose)
+  - [queue.processBatch(handler, [options])](#queueprocessbatchhandler-options)
+  - [queue.stop([options])](#queuestopoptions)
+  - [queue.close([options])](#queuecloseoptions)
   - [queue.getJob(id)](#queuegetjobid)
+  - [queue.getJobLogs(id, [options])](#queuegetjoblogsid-options)
+  - [queue.getChildrenValues(id)](#queuegetchildrenvaluesid)
+  - [queue.cancelJob(id, [reason])](#queuecanceljobid-reason)
+  - [queue.getRepeatableJobs()](#queuegetrepeatablejobs)
+  - [queue.removeRepeatable(repeatKey)](#queueremoverepeatablerepeatkey)
   - [queue.getJobMetadata(jobId)](#queuegetjobmetadatajobid)
   - [queue.getDLQ([options])](#queuegetdlqoptions)
   - [queue.getDLQCount()](#queuegetdlqcount)
@@ -286,25 +293,34 @@ queue.process(async (job) => {
 
 ---
 
-### `queue.stop()`
+### `queue.stop([options])`
 
-Stops worker polling, clears background retry and stalled-job recovery schedulers, and waits for all active in-flight jobs to complete.
+Stops worker polling, clears background retry and stalled-job recovery schedulers, and waits for active in-flight jobs up to `timeoutMs` (default: `10000` ms). If active jobs remain after `timeoutMs`, triggers `abortController.abort()` on all remaining active jobs so shutdown completes cleanly.
+
+#### Parameters
+
+- `options` (`ShutdownOptions`, optional):
+  - `timeoutMs` (`number | null`, optional): Maximum milliseconds to wait for active jobs before aborting. Default: `10000`.
 
 #### Returns
 
-- `Promise<void>`: Resolves when all active jobs have settled and schedulers have cleared.
+- `Promise<void>`: Resolves when active jobs have settled or the shutdown timeout + abort grace period elapses.
 
 #### Example
 
 ```javascript
-await queue.stop();
+await queue.stop({ timeoutMs: 10000 });
 ```
 
 ---
 
-### `queue.close()`
+### `queue.close([options])`
 
-Calls `queue.stop()` to settle active jobs and then gracefully closes queue-owned Redis connections (`producer.quit()` and `consumer.quit()`). Externally provided client instances are preserved.
+Calls `queue.stop(options)` to settle or abort active jobs within `timeoutMs` and then gracefully closes queue-owned Redis connections. Externally provided client instances are preserved.
+
+#### Parameters
+
+- `options` (`ShutdownOptions`, optional): `{ timeoutMs?: number | null }` (default `10000`).
 
 #### Returns
 
@@ -313,8 +329,57 @@ Calls `queue.stop()` to settle active jobs and then gracefully closes queue-owne
 #### Example
 
 ```javascript
-await queue.close();
+await queue.close({ timeoutMs: 10000 });
 ```
+
+---
+
+### `queue.enqueueFlow(flowSpec)`
+
+Atomically enqueues a parent–child DAG flow where parent jobs stay in `"waiting-children"` until all children complete.
+
+```javascript
+const flow = await queue.enqueueFlow({
+  data: { step: "aggregate" },
+  children: [{ data: { step: "part-1" } }, { data: { step: "part-2" } }]
+});
+```
+
+---
+
+### `queue.processBatch(handler, [options])`
+
+Starts batch worker processing, delivering arrays of up to `batchSize` (default `10`) jobs to `handler(jobs)`, flushing partial batches after `maxWaitMs` (default `250`).
+
+```javascript
+await queue.processBatch(async (jobs) => {
+  await db.bulkInsert(jobs.map((j) => j.data));
+}, { batchSize: 50, maxWaitMs: 250 });
+```
+
+---
+
+### `queue.cancelJob(id, [reason])`
+
+Atomically removes `"waiting"`, `"delayed"`, or `"waiting-children"` jobs and transitions them to `"cancelled"`. For `"active"` jobs, flags cancellation in Redis and publishes a control signal so the next heartbeat (or Pub/Sub) aborts `job.signal` cleanly. Returns `Promise<boolean>`.
+
+---
+
+### `queue.getJobLogs(id, [options])`
+
+Retrieves bounded streaming log lines written via `job.log(msg)` from `<keyPrefix>:job:<id>:logs`. Supports `{ start, end }` (default `0, -1`). Returns `Promise<string[]>`.
+
+---
+
+### `queue.getChildrenValues(id)`
+
+Retrieves completed child return values keyed by child job ID for a parent flow job. Returns `Promise<Record<string, any>>`.
+
+---
+
+### `queue.getRepeatableJobs()` & `queue.removeRepeatable(repeatKey)`
+
+Lists registered repeatable/cron schedules or unregisters a schedule by `repeatKey` so future ticks stop.
 
 ---
 

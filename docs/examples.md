@@ -357,3 +357,84 @@ async function inspectAndReprocessDLQ() {
 
 inspectAndReprocessDLQ().catch(console.error);
 ```
+
+---
+
+## 11. Priority Queues & Fair Multi-Tenant Scheduling
+
+```javascript
+const { ResilientQueue } = require("@mayurbhusare/resilient-queue");
+
+const queue = new ResilientQueue({ redisUrl: "redis://127.0.0.1:6379" });
+
+// Named tiers ("critical" > "high" > "normal" > "low") or numbers 0–9999
+await queue.enqueue({ alert: "disk-full" }, { priority: "critical" });
+await queue.enqueue({ report: "daily" }, { priority: 2 });
+
+// Fair round-robin per tenant so noisy tenants cannot starve others
+await queue.enqueue({ invoice: 1 }, { group: "tenant-A" });
+await queue.enqueue({ invoice: 2 }, { group: "tenant-B" });
+```
+
+---
+
+## 12. Distributed Rate Limiting
+
+```javascript
+const queue = new ResilientQueue({
+  redisUrl: "redis://127.0.0.1:6379",
+  rateLimiter: {
+    max: 100,
+    duration: 1000,
+    groupKey: (job) => job.data.apiKey // Omit for queue-wide rate limiting
+  }
+});
+```
+
+---
+
+## 13. Parent–Child Flows (DAGs) & Batch Processing
+
+```javascript
+const flow = await queue.enqueueFlow({
+  data: { step: "merge-results" },
+  children: [
+    { data: { step: "fetch-users" } },
+    { data: { step: "fetch-orders" } }
+  ]
+});
+
+await queue.processBatch(async (jobs) => {
+  for (const job of jobs) {
+    await job.log(`Processing step ${job.data.step}`);
+    if (job.data.step === "merge-results") {
+      const childResults = await job.getChildrenValues();
+      return { merged: Object.values(childResults) };
+    }
+  }
+  return jobs.map((j) => ({ ok: j.data.step }));
+}, { batchSize: 50, maxWaitMs: 250 });
+```
+
+---
+
+## 14. Repeatable/Cron Jobs, Debouncing, Logs, Cancellation & Bounded Close
+
+```javascript
+// 1. Repeatable / Cron job with deterministic deduplication
+await queue.enqueue({ task: "hourly-cleanup" }, {
+  repeat: { cron: "0 * * * *", key: "hourly-cleanup", tz: "UTC" }
+});
+
+// 2. Debounce bursty webhook events by 500ms
+await queue.enqueue({ docId: "doc-1" }, {
+  deduplication: { key: "reindex:doc-1", mode: "debounce", delay: 500, unlockOnComplete: true }
+});
+
+// 3. Cancel waiting, delayed, or active jobs and inspect logs
+const logs = await queue.getJobLogs(jobId);
+await queue.cancelJob(jobId, "User cancelled");
+
+// 4. Bounded graceful shutdown for Kubernetes SIGTERM
+await queue.close({ timeoutMs: 10000 });
+```

@@ -13,6 +13,235 @@ const RENEW_LOCK_SPEC = {
   `
 };
 
+const RENEW_LOCK_CHECK_SPEC = {
+  numberOfKeys: 3,
+  lua: `
+    local currentToken = redis.call('HGET', KEYS[1], ARGV[1])
+    if currentToken ~= ARGV[2] then
+      return 0
+    end
+    if redis.call('HGET', KEYS[3], 'cancelRequested') == '1' then
+      return 2
+    end
+    redis.call('ZADD', KEYS[2], ARGV[3], ARGV[1])
+    return 1
+  `
+};
+
+const DEQUEUE_BATCH_SPEC = {
+  numberOfKeys: 7,
+  lua: `
+    local mainKey = KEYS[1]
+    local activeKey = KEYS[2]
+    local priorityKey = KEYS[3]
+    local groupsKey = KEYS[4]
+    local groupsSetKey = KEYS[5]
+    local groupsWaitingKey = KEYS[6]
+    local rateLimitKey = KEYS[7]
+
+    local groupKeyPrefix = ARGV[1]
+    local now = tonumber(ARGV[2])
+    local rlMax = tonumber(ARGV[3]) or 0
+    local rlDuration = tonumber(ARGV[4]) or 0
+    local rlUnique = ARGV[5] or ''
+    local maxCount = tonumber(ARGV[6]) or 1
+
+    local prioCount = redis.call('ZCARD', priorityKey)
+    local grpCount = redis.call('LLEN', groupsKey)
+    local mainCount = redis.call('LLEN', mainKey)
+
+    if prioCount == 0 and grpCount == 0 and mainCount == 0 then
+      return { 'empty', 0 }
+    end
+
+    local limit = maxCount
+    if rlMax > 0 and rlDuration > 0 then
+      redis.call('ZREMRANGEBYSCORE', rateLimitKey, '-inf', now - rlDuration)
+      local used = redis.call('ZCARD', rateLimitKey)
+      if used >= rlMax then
+        local oldest = redis.call('ZRANGE', rateLimitKey, 0, 0, 'WITHSCORES')
+        local waitMs = 1
+        if oldest and #oldest >= 2 then
+          waitMs = math.max(1, math.ceil(tonumber(oldest[2]) + rlDuration - now))
+        end
+        return { 'rate_limited', waitMs }
+      end
+      limit = math.min(maxCount, rlMax - used)
+    end
+
+    local jobs = {}
+    local normalScoreCutoff = 99960000000000
+
+    for i = 1, limit do
+      local jobId = nil
+
+      local topPrio = redis.call('ZRANGE', priorityKey, 0, 0, 'WITHSCORES')
+      if topPrio and #topPrio >= 2 and tonumber(topPrio[2]) < normalScoreCutoff then
+        local popped = redis.call('ZPOPMIN', priorityKey, 1)
+        if popped and #popped >= 1 then
+          jobId = popped[1]
+        end
+      end
+
+      if not jobId then
+        while redis.call('LLEN', groupsKey) > 0 do
+          local gid = redis.call('LPOP', groupsKey)
+          if not gid then break end
+          local gKey = groupKeyPrefix .. gid
+          local popped = redis.call('ZPOPMIN', gKey, 1)
+          if popped and #popped >= 1 then
+            jobId = popped[1]
+            local curW = tonumber(redis.call('GET', groupsWaitingKey)) or 0
+            if curW > 0 then
+              redis.call('DECR', groupsWaitingKey)
+            end
+            if redis.call('ZCARD', gKey) > 0 then
+              redis.call('RPUSH', groupsKey, gid)
+            else
+              redis.call('SREM', groupsSetKey, gid)
+            end
+            break
+          else
+            redis.call('SREM', groupsSetKey, gid)
+          end
+        end
+      end
+
+      if not jobId and redis.call('LLEN', mainKey) > 0 then
+        jobId = redis.call('LPOP', mainKey)
+      end
+
+      if not jobId and redis.call('ZCARD', priorityKey) > 0 then
+        local popped = redis.call('ZPOPMIN', priorityKey, 1)
+        if popped and #popped >= 1 then
+          jobId = popped[1]
+        end
+      end
+
+      if not jobId then
+        break
+      end
+
+      redis.call('RPUSH', activeKey, jobId)
+      if rlMax > 0 and rlDuration > 0 then
+        redis.call('ZADD', rateLimitKey, now, rlUnique .. ':' .. tostring(i))
+        redis.call('PEXPIRE', rateLimitKey, rlDuration)
+      end
+      table.insert(jobs, jobId)
+    end
+
+    if #jobs == 0 then
+      return { 'empty', 0 }
+    end
+
+    return { 'jobs', jobs }
+  `
+};
+
+const CHECK_AND_DEFER_RATE_LIMIT_SPEC = {
+  numberOfKeys: 4,
+  lua: `
+    local rateLimitKey = KEYS[1]
+    local delayedKey = KEYS[2]
+    local activeKey = KEYS[3]
+    local jobKey = KEYS[4]
+
+    local jobId = ARGV[1]
+    local now = tonumber(ARGV[2])
+    local rlMax = tonumber(ARGV[3])
+    local rlDuration = tonumber(ARGV[4])
+    local uniqueMember = ARGV[5]
+
+    redis.call('ZREMRANGEBYSCORE', rateLimitKey, '-inf', now - rlDuration)
+    local used = redis.call('ZCARD', rateLimitKey)
+
+    if used < rlMax then
+      redis.call('ZADD', rateLimitKey, now, uniqueMember)
+      redis.call('PEXPIRE', rateLimitKey, rlDuration)
+      return { 1, 0, 0 }
+    end
+
+    local oldest = redis.call('ZRANGE', rateLimitKey, 0, 0, 'WITHSCORES')
+    local waitMs = 1
+    if oldest and #oldest >= 2 then
+      waitMs = math.max(1, math.ceil(tonumber(oldest[2]) + rlDuration - now))
+    end
+    local executeAt = now + waitMs
+
+    redis.call('LREM', activeKey, 1, jobId)
+    redis.call('ZADD', delayedKey, executeAt, jobId)
+    redis.call('HSET', jobKey, 'state', 'delayed', 'executeAt', tostring(executeAt))
+
+    return { 0, waitMs, executeAt }
+  `
+};
+
+const CANCEL_JOB_SPEC = {
+  numberOfKeys: 10,
+  lua: `
+    local jobKey = KEYS[1]
+    local mainKey = KEYS[2]
+    local delayedKey = KEYS[3]
+    local priorityKey = KEYS[4]
+    local groupKey = KEYS[5]
+    local groupsSetKey = KEYS[6]
+    local groupsWaitingKey = KEYS[7]
+    local waitingChildrenKey = KEYS[8]
+    local depsSetKey = KEYS[9]
+    local idemKey = KEYS[10]
+
+    local jobId = ARGV[1]
+    local now = ARGV[2]
+    local reason = ARGV[3]
+
+    if redis.call('EXISTS', jobKey) == 0 then
+      return { 0, 'not_found' }
+    end
+
+    local st = redis.call('HGET', jobKey, 'state')
+    if st == 'completed' or st == 'failed' or st == 'cancelled' then
+      return { 0, st }
+    end
+
+    if st == 'active' then
+      redis.call('HSET', jobKey, 'cancelRequested', '1', 'cancelledAt', now)
+      if reason and reason ~= '' then
+        redis.call('HSET', jobKey, 'cancellationReason', reason)
+      end
+      return { 2, 'active' }
+    end
+
+    redis.call('LREM', mainKey, 0, jobId)
+    redis.call('ZREM', delayedKey, jobId)
+    redis.call('ZREM', priorityKey, jobId)
+
+    if groupKey ~= jobKey then
+      if redis.call('ZREM', groupKey, jobId) > 0 then
+        local curW = tonumber(redis.call('GET', groupsWaitingKey)) or 0
+        if curW > 0 then
+          redis.call('DECR', groupsWaitingKey)
+        end
+      end
+    end
+
+    redis.call('SREM', waitingChildrenKey, jobId)
+    redis.call('DEL', depsSetKey)
+
+    if idemKey ~= jobKey then
+      if redis.call('GET', idemKey) == jobId then
+        redis.call('DEL', idemKey)
+      end
+    end
+
+    redis.call('HSET', jobKey, 'state', 'cancelled', 'cancelledAt', now)
+    if reason and reason ~= '' then
+      redis.call('HSET', jobKey, 'cancellationReason', reason)
+    end
+
+    return { 1, st or 'waiting' }
+  `
+};
+
 const RELEASE_LOCK_SPEC = {
   numberOfKeys: 4,
   lua: `
@@ -151,6 +380,10 @@ const RECOVER_STALLED_BATCH_SPEC = {
 
 const LUA_COMMANDS = {
   rqRenewLock: RENEW_LOCK_SPEC,
+  rqRenewLockCheck: RENEW_LOCK_CHECK_SPEC,
+  rqDequeueBatch: DEQUEUE_BATCH_SPEC,
+  rqCheckAndDeferRateLimit: CHECK_AND_DEFER_RATE_LIMIT_SPEC,
+  rqCancelJob: CANCEL_JOB_SPEC,
   rqReleaseLock: RELEASE_LOCK_SPEC,
   rqScanStalledLocks: SCAN_STALLED_LOCKS_SPEC,
   rqRecoverStalledBatch: RECOVER_STALLED_BATCH_SPEC
@@ -171,6 +404,13 @@ class StalledJobManager {
     this.keyPrefix = options.keyPrefix || "rq";
     this.mainQueueKey = `${this.keyPrefix}:main`;
     this.activeQueueKey = `${this.keyPrefix}:active`;
+    this.delayedQueueKey = `${this.keyPrefix}:delayed`;
+    this.priorityQueueKey = `${this.keyPrefix}:priority`;
+    this.groupsKey = `${this.keyPrefix}:groups`;
+    this.groupsSetKey = `${this.keyPrefix}:groups_set`;
+    this.groupsWaitingKey = `${this.keyPrefix}:groups_waiting`;
+    this.notifyKey = `${this.keyPrefix}:notify`;
+    this.waitingChildrenKey = `${this.keyPrefix}:waiting_children`;
     this.locksKey = `${this.keyPrefix}:locks`;
     this.tokensKey = `${this.keyPrefix}:lock_tokens`;
     this.stalledMetaKey = `${this.keyPrefix}:stalled_meta`;
@@ -247,6 +487,160 @@ class StalledJobManager {
   }
 
   /**
+   * Non-blocking atomic batch dequeue supporting priority queues, fair group
+   * round-robin, main FIFO queue, and queue-wide rate limiting.
+   */
+  async dequeueBatch(options = {}) {
+    const {
+      batchSize = 1,
+      rateLimiter = null,
+      uniqueNonce = ""
+    } = options || {};
+
+    const hasQueueLimiter =
+      rateLimiter &&
+      typeof rateLimiter === "object" &&
+      !rateLimiter.groupKey &&
+      rateLimiter.max > 0 &&
+      rateLimiter.duration > 0;
+
+    const rlKey = `${this.keyPrefix}:ratelimit:__queue__`;
+    const rlMax = hasQueueLimiter ? rateLimiter.max : 0;
+    const rlDuration = hasQueueLimiter ? rateLimiter.duration : 0;
+    const now = Date.now();
+
+    const result = await execLua(
+      this.producer,
+      "rqDequeueBatch",
+      DEQUEUE_BATCH_SPEC,
+      [
+        this.mainQueueKey,
+        this.activeQueueKey,
+        this.priorityQueueKey,
+        this.groupsKey,
+        this.groupsSetKey,
+        this.groupsWaitingKey,
+        rlKey
+      ],
+      [
+        `${this.keyPrefix}:group:`,
+        now,
+        rlMax,
+        rlDuration,
+        uniqueNonce || String(now),
+        batchSize
+      ]
+    );
+
+    if (!Array.isArray(result) || result.length === 0) {
+      return { status: "empty", jobs: [], waitMs: 0 };
+    }
+
+    const status = result[0];
+    if (status === "rate_limited") {
+      return { status: "rate_limited", jobs: [], waitMs: Number(result[1]) || 1 };
+    }
+    if (status === "jobs") {
+      return {
+        status: "jobs",
+        jobs: Array.isArray(result[1]) ? result[1] : [],
+        waitMs: 0
+      };
+    }
+
+    return { status: "empty", jobs: [], waitMs: 0 };
+  }
+
+  /**
+   * Waits for a queue notification signal on consumer connection up to timeoutSec.
+   */
+  async waitForNotification(consumer, timeoutSec = 1) {
+    if (!consumer || typeof consumer.blpop !== "function") {
+      return null;
+    }
+    try {
+      return await consumer.blpop(this.notifyKey, timeoutSec);
+    } catch (err) {
+      if (err.message && err.message.includes("Connection is closed")) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Atomically checks a keyed rate limit and defers the job to delayed ZSET
+   * without incrementing retry attempt if limited.
+   */
+  async checkAndDeferKeyedRateLimit(jobId, rlKeyName, max, duration, uniqueMember) {
+    const rlKey = `${this.keyPrefix}:ratelimit:${rlKeyName}`;
+    const jobKey = this._jobKey(jobId);
+    const now = Date.now();
+
+    const result = await execLua(
+      this.producer,
+      "rqCheckAndDeferRateLimit",
+      CHECK_AND_DEFER_RATE_LIMIT_SPEC,
+      [rlKey, this.delayedQueueKey, this.activeQueueKey, jobKey],
+      [String(jobId), now, max, duration, uniqueMember || `${jobId}:${now}`]
+    );
+
+    if (Array.isArray(result) && Number(result[0]) === 0) {
+      return {
+        allowed: false,
+        waitMs: Number(result[1]) || 1,
+        executeAt: Number(result[2]) || now + 1
+      };
+    }
+    return { allowed: true, waitMs: 0, executeAt: 0 };
+  }
+
+  /**
+   * Atomically cancels a waiting/delayed/waiting-children job or flags an active job for cancellation.
+   */
+  async cancelJob(jobId, reason = "") {
+    if (!jobId) {
+      return { cancelled: false, status: "not_found" };
+    }
+    const idStr = String(jobId);
+    const jobKey = this._jobKey(idStr);
+    const meta = await this.producer.hmget(jobKey, "group", "idempotencyKey");
+    const groupId = meta && meta[0] ? meta[0] : null;
+    const idemId = meta && meta[1] ? meta[1] : null;
+
+    const groupKey = groupId ? `${this.keyPrefix}:group:${groupId}` : jobKey;
+    const idemKey = idemId ? `${this.keyPrefix}:idempotency:${idemId}` : jobKey;
+    const depsKey = `${this.keyPrefix}:deps:${idStr}`;
+
+    const res = await execLua(
+      this.producer,
+      "rqCancelJob",
+      CANCEL_JOB_SPEC,
+      [
+        jobKey,
+        this.mainQueueKey,
+        this.delayedQueueKey,
+        this.priorityQueueKey,
+        groupKey,
+        this.groupsSetKey,
+        this.groupsWaitingKey,
+        this.waitingChildrenKey,
+        depsKey,
+        idemKey
+      ],
+      [idStr, String(Date.now()), reason ? String(reason) : ""]
+    );
+
+    const code = Array.isArray(res) ? Number(res[0]) : 0;
+    const prevState = Array.isArray(res) ? res[1] : "not_found";
+    return {
+      cancelled: code > 0,
+      isActive: code === 2,
+      previousState: prevState
+    };
+  }
+
+  /**
    * Renew the visibility lock using the fencing token.
    * If the token does not match (lease was lost or recovered), renewal fails.
    */
@@ -266,21 +660,45 @@ class StalledJobManager {
   }
 
   /**
-   * Start a recurring heartbeat to extend the visibility lock while the job is active.
-   * Calls onLeaseLost callback if the lock token is no longer valid.
+   * Renews visibility lock and checks if job cancellation was requested.
+   * Returns 1 if renewed, 0 if lease lost, 2 if cancel requested.
    */
-  startHeartbeat(jobId, lockToken = null, onLeaseLost = null) {
+  async renewLockWithCancelCheck(jobId, lockToken) {
+    if (!jobId || !lockToken) return 0;
+
+    const newExpiry = Date.now() + this.lockDuration;
+    const result = await execLua(
+      this.producer,
+      "rqRenewLockCheck",
+      RENEW_LOCK_CHECK_SPEC,
+      [this.tokensKey, this.locksKey, this._jobKey(jobId)],
+      [jobId, lockToken, newExpiry]
+    );
+
+    return Number(result) || 0;
+  }
+
+  /**
+   * Start a recurring heartbeat to extend the visibility lock while the job is active.
+   * Calls onLeaseLost callback if the lock token is no longer valid, or onCancelled if cancelled.
+   */
+  startHeartbeat(jobId, lockToken = null, onLeaseLost = null, onCancelled = null) {
     if (!jobId) return;
     this.stopHeartbeat(jobId);
 
     const timer = setInterval(async () => {
       try {
         if (lockToken) {
-          const renewed = await this.renewLock(jobId, lockToken);
-          if (!renewed) {
+          const status = await this.renewLockWithCancelCheck(jobId, lockToken);
+          if (status === 0) {
             this.stopHeartbeat(jobId);
             if (typeof onLeaseLost === "function") {
               onLeaseLost();
+            }
+          } else if (status === 2) {
+            this.stopHeartbeat(jobId);
+            if (typeof onCancelled === "function") {
+              onCancelled();
             }
           }
         } else {
@@ -460,6 +878,15 @@ class StalledJobManager {
           this.onDLQ(job, meta.failureReason || "Job stalled");
         }
       }
+    }
+
+    if (totalRecovered > 0) {
+      try {
+        const len = await this.producer.llen(this.notifyKey);
+        if (len === 0) {
+          await this.producer.rpush(this.notifyKey, "1");
+        }
+      } catch {}
     }
 
     return totalRecovered;

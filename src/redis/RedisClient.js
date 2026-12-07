@@ -209,7 +209,9 @@ function resolveConfig(input) {
     "pausePollInterval",
     "maxDelayedPollInterval",
     "removeOnComplete",
-    "removeOnFail"
+    "removeOnFail",
+    "rateLimiter",
+    "maxLogEntries"
   ];
   const keys = Object.keys(input);
   const onlyQueueKeys = keys.length > 0 && keys.every(k => queueKeys.includes(k));

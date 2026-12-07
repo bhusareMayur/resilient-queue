@@ -1,5 +1,5 @@
 const { EventEmitter } = require("events");
-const { randomUUID } = require("node:crypto");
+const { randomUUID, createHash } = require("node:crypto");
 
 const RedisClient = require("../redis/RedisClient");
 const { registerCommands, execLua } = require("../redis/LuaScripts");
@@ -7,8 +7,83 @@ const IdempotencyManager = require("../managers/IdempotencyManager");
 const DLQManager = require("../managers/DLQManager");
 const RetryManager = require("../managers/RetryManager");
 const StalledJobManager = require("../managers/StalledJobManager");
-const { JobTimeoutError } = require("../errors/Errors");
+const { JobTimeoutError, JobCancelledError } = require("../errors/Errors");
 const JobStateManager = require("../managers/JobStateManager");
+const { parseCron, getNextCronTimestamp } = require("../utils/CronParser");
+
+const PRIORITY_TIERS = {
+  critical: 10,
+  high: 8,
+  normal: 5,
+  medium: 5,
+  low: 2
+};
+
+function normalizePriority(priority) {
+  if (priority === undefined || priority === null) {
+    return null;
+  }
+  if (typeof priority === "string") {
+    const key = priority.trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(PRIORITY_TIERS, key)) {
+      return PRIORITY_TIERS[key];
+    }
+    throw new Error(
+      `Invalid priority tier "${priority}". Expected "critical", "high", "normal", "medium", "low", or a number 0-9999`
+    );
+  }
+  if (typeof priority === "number" && Number.isFinite(priority) && priority >= 0 && priority <= 9999) {
+    return priority;
+  }
+  throw new Error("priority must be a finite number between 0 and 9999 or a named tier");
+}
+
+function normalizeGroup(group) {
+  if (group === undefined || group === null) {
+    return null;
+  }
+  if (typeof group !== "string" || group.trim() === "") {
+    throw new Error("group must be a non-empty string");
+  }
+  return group;
+}
+
+function validateRateLimiter(rateLimiter) {
+  if (rateLimiter === undefined || rateLimiter === null) {
+    return null;
+  }
+  if (typeof rateLimiter !== "object" || Array.isArray(rateLimiter)) {
+    throw new Error("rateLimiter must be an object with max and duration");
+  }
+  const { max, duration, groupKey } = rateLimiter;
+  if (typeof max !== "number" || !Number.isInteger(max) || max < 1) {
+    throw new Error("rateLimiter.max must be a positive integer");
+  }
+  if (typeof duration !== "number" || !Number.isFinite(duration) || duration <= 0) {
+    throw new Error("rateLimiter.duration must be a positive number");
+  }
+  if (groupKey !== undefined && groupKey !== null && typeof groupKey !== "function") {
+    throw new Error("rateLimiter.groupKey must be a function");
+  }
+  return { max, duration, groupKey: groupKey || null };
+}
+
+function toTimestampMs(val, fieldName) {
+  if (val === undefined || val === null) {
+    return null;
+  }
+  if (val instanceof Date) {
+    const ms = val.getTime();
+    if (isNaN(ms)) {
+      throw new Error(`${fieldName} must be a valid Date or timestamp`);
+    }
+    return ms;
+  }
+  if (typeof val === "number" && Number.isFinite(val)) {
+    return val;
+  }
+  throw new Error(`${fieldName} must be a valid Date or timestamp`);
+}
 
 const ROLLBACK_PAUSED_JOB_SPEC = {
   numberOfKeys: 2,
@@ -60,7 +135,9 @@ class ResilientQueue extends EventEmitter {
       timeoutGracePeriod,
       maxDelayedPollInterval = 5000,
       removeOnComplete,
-      removeOnFail
+      removeOnFail,
+      rateLimiter,
+      maxLogEntries = 100
     } = options;
 
     if (
@@ -131,6 +208,16 @@ class ResilientQueue extends EventEmitter {
 
     this.removeOnComplete = JobStateManager.normalizeRetentionPolicy(removeOnComplete);
     this.removeOnFail = JobStateManager.normalizeRetentionPolicy(removeOnFail);
+    this.rateLimiter = validateRateLimiter(rateLimiter);
+
+    if (
+      maxLogEntries !== undefined &&
+      maxLogEntries !== null &&
+      (typeof maxLogEntries !== "number" || !Number.isInteger(maxLogEntries) || maxLogEntries < 1)
+    ) {
+      throw new Error("maxLogEntries must be a positive integer");
+    }
+    this.maxLogEntries = maxLogEntries || 100;
 
     this.jobTimeout = jobTimeout || null;
     this.lockDuration = lockDuration;
@@ -169,6 +256,9 @@ class ResilientQueue extends EventEmitter {
     this.stalledScheduler = null;
     this.stalledSchedulerTask = null;
     this.activeJobs = new Set();
+    this._activeAbortControllers = new Set();
+    this._stopSignalPromise = null;
+    this._stopSignalResolve = null;
     this.fetcherPromise = null;
     this.workers = [];
 
@@ -196,13 +286,21 @@ class ResilientQueue extends EventEmitter {
     this.dlqKey = `${effectiveKeyPrefix}:dlq`;
     this.pausedKey = `${effectiveKeyPrefix}:paused`;
     this.controlChannel = `${effectiveKeyPrefix}:control`;
+    this.priorityQueueKey = `${effectiveKeyPrefix}:priority`;
+    this.groupsKey = `${effectiveKeyPrefix}:groups`;
+    this.groupsSetKey = `${effectiveKeyPrefix}:groups_set`;
+    this.groupsWaitingKey = `${effectiveKeyPrefix}:groups_waiting`;
+    this.notifyKey = `${effectiveKeyPrefix}:notify`;
+    this.waitingChildrenKey = `${effectiveKeyPrefix}:waiting_children`;
+    this.repeatsKey = `${effectiveKeyPrefix}:repeats`;
 
     this.jobStateManager = new JobStateManager(
       this.producer,
       effectiveKeyPrefix,
       {
         removeOnComplete: this.removeOnComplete,
-        removeOnFail: this.removeOnFail
+        removeOnFail: this.removeOnFail,
+        maxLogEntries: this.maxLogEntries
       }
     );
 
@@ -331,6 +429,17 @@ class ResilientQueue extends EventEmitter {
       const executeAt = Number(message.slice(8));
       if (Number.isFinite(executeAt)) {
         this._scheduleDelayedPromotionAt(executeAt);
+      }
+    } else if (typeof message === "string" && message.startsWith("cancel:")) {
+      const cancelledId = message.slice(7);
+      if (cancelledId && this._activeJobEntries) {
+        const entry = this._activeJobEntries.get(cancelledId);
+        if (entry) {
+          entry.job.isCancelled = true;
+          if (!entry.abortController.signal.aborted) {
+            entry.abortController.abort(new JobCancelledError("Job was cancelled"));
+          }
+        }
       }
     }
   }
@@ -465,9 +574,9 @@ class ResilientQueue extends EventEmitter {
    */
   _prepareJob(data, options = {}) {
     const {
-      idempotencyKey,
-      ttlSeconds,
-      delay,
+      idempotencyKey: rawIdempotencyKey,
+      ttlSeconds: rawTtlSeconds,
+      delay: rawDelay,
       runAt,
       jobTimeout,
       maxRetries,
@@ -479,8 +588,62 @@ class ResilientQueue extends EventEmitter {
       backoff,
       fn,
       removeOnComplete,
-      removeOnFail
+      removeOnFail,
+      priority: rawPriority,
+      group: rawGroup,
+      dependsOn,
+      parentId,
+      deduplication,
+      unlockOnComplete: rawUnlockOnComplete,
+      failParentOnFailure,
+      _repeatKey,
+      _repeatEpoch
     } = options || {};
+
+    let deduplicationMode = "drop";
+    let deduplicationDelay = null;
+    let idempotencyKey = rawIdempotencyKey || null;
+    let ttlSeconds = rawTtlSeconds ?? null;
+    let unlockOnComplete = Boolean(rawUnlockOnComplete);
+
+    if (deduplication !== undefined && deduplication !== null) {
+      if (typeof deduplication !== "object" || Array.isArray(deduplication)) {
+        throw new Error("deduplication must be an object");
+      }
+      if (!deduplication.key || typeof deduplication.key !== "string") {
+        throw new Error("deduplication.key must be a non-empty string");
+      }
+      if (rawIdempotencyKey && rawIdempotencyKey !== deduplication.key) {
+        throw new Error("Cannot specify conflicting idempotencyKey and deduplication.key");
+      }
+      idempotencyKey = deduplication.key;
+
+      if (deduplication.mode !== undefined && deduplication.mode !== null) {
+        if (!["drop", "debounce", "replace"].includes(deduplication.mode)) {
+          throw new Error('deduplication.mode must be "drop", "debounce", or "replace"');
+        }
+        deduplicationMode = deduplication.mode;
+      }
+
+      if (deduplication.delay !== undefined && deduplication.delay !== null) {
+        if (
+          typeof deduplication.delay !== "number" ||
+          !Number.isFinite(deduplication.delay) ||
+          deduplication.delay < 0
+        ) {
+          throw new Error("deduplication.delay must be a non-negative number");
+        }
+        deduplicationDelay = deduplication.delay;
+      }
+
+      if (deduplication.ttlSeconds !== undefined && deduplication.ttlSeconds !== null) {
+        ttlSeconds = deduplication.ttlSeconds;
+      }
+
+      if (deduplication.unlockOnComplete !== undefined) {
+        unlockOnComplete = Boolean(deduplication.unlockOnComplete);
+      }
+    }
 
     if (ttlSeconds !== undefined && ttlSeconds !== null) {
       if (typeof ttlSeconds !== "number" || !Number.isInteger(ttlSeconds)) {
@@ -505,6 +668,24 @@ class ResilientQueue extends EventEmitter {
       fn
     });
 
+    const priority = normalizePriority(rawPriority);
+    const group = normalizeGroup(rawGroup);
+
+    let normalizedDependsOn = null;
+    if (dependsOn !== undefined && dependsOn !== null) {
+      if (!Array.isArray(dependsOn)) {
+        throw new Error("dependsOn must be an array of job IDs");
+      }
+      if (dependsOn.length > 0) {
+        normalizedDependsOn = dependsOn.map((id) => {
+          if (!id || (typeof id !== "string" && typeof id !== "number")) {
+            throw new Error("Each dependency ID in dependsOn must be a non-empty string or number");
+          }
+          return String(id);
+        });
+      }
+    }
+
     let resolvedRemoveOnComplete = this.removeOnComplete;
     if (options && "removeOnComplete" in options && options.removeOnComplete !== undefined) {
       resolvedRemoveOnComplete = JobStateManager.normalizeRetentionPolicy(options.removeOnComplete);
@@ -513,6 +694,17 @@ class ResilientQueue extends EventEmitter {
     let resolvedRemoveOnFail = this.removeOnFail;
     if (options && "removeOnFail" in options && options.removeOnFail !== undefined) {
       resolvedRemoveOnFail = JobStateManager.normalizeRetentionPolicy(options.removeOnFail);
+    }
+
+    const delay =
+      deduplicationMode === "debounce"
+        ? deduplicationDelay ?? rawDelay
+        : rawDelay;
+
+    if (deduplicationMode === "debounce") {
+      if (delay === undefined || delay === null || typeof delay !== "number" || !Number.isFinite(delay) || delay < 0) {
+        throw new Error("debounce deduplication mode requires a non-negative delay");
+      }
     }
 
     let isDelayed = false;
@@ -527,20 +719,10 @@ class ResilientQueue extends EventEmitter {
     }
 
     if (runAt !== undefined && runAt !== null) {
-      if (delay !== undefined && delay !== null) {
+      if (rawDelay !== undefined && rawDelay !== null) {
         throw new Error("Cannot specify both delay and runAt");
       }
-      let timestamp;
-      if (runAt instanceof Date) {
-        timestamp = runAt.getTime();
-        if (isNaN(timestamp)) {
-          throw new Error("runAt must be a valid Date or timestamp");
-        }
-      } else if (typeof runAt === "number" && Number.isFinite(runAt)) {
-        timestamp = runAt;
-      } else {
-        throw new Error("runAt must be a valid Date or timestamp");
-      }
+      const timestamp = toTimestampMs(runAt, "runAt");
       isDelayed = true;
       executeAt = timestamp;
     }
@@ -554,6 +736,38 @@ class ResilientQueue extends EventEmitter {
       ttlSeconds: ttlSeconds ?? null,
       createdAt: Date.now()
     };
+
+    if (priority !== null) {
+      job.priority = priority;
+    }
+
+    if (group !== null) {
+      job.group = group;
+    }
+
+    if (normalizedDependsOn) {
+      job.dependsOn = normalizedDependsOn;
+    }
+
+    if (parentId) {
+      job.parentId = String(parentId);
+    }
+
+    if (unlockOnComplete) {
+      job.unlockOnComplete = true;
+    }
+
+    if (failParentOnFailure) {
+      job.failParentOnFailure = true;
+    }
+
+    if (_repeatKey) {
+      job.repeatKey = _repeatKey;
+    }
+
+    if (_repeatEpoch !== undefined && _repeatEpoch !== null) {
+      job.repeatEpoch = _repeatEpoch;
+    }
 
     if (resolvedRemoveOnComplete !== null && resolvedRemoveOnComplete !== undefined) {
       job.removeOnComplete = resolvedRemoveOnComplete;
@@ -622,10 +836,116 @@ class ResilientQueue extends EventEmitter {
       job,
       isDelayed,
       executeAt,
+      delayMs: delay ?? 0,
+      priority,
+      group,
+      dependsOn: normalizedDependsOn,
       idempotencyKey: idempotencyKey || null,
       ttlSeconds: ttlSeconds ?? null,
+      deduplicationMode,
+      unlockOnComplete,
       removeOnComplete: resolvedRemoveOnComplete,
       removeOnFail: resolvedRemoveOnFail
+    };
+  }
+
+  /**
+   * Computes dispatch mode & score/priority for dependency and replace scripts.
+   */
+  _resolveDispatchTarget(prepared) {
+    if (prepared.isDelayed) {
+      return { mode: "delayed", scoreOrPriority: prepared.executeAt, groupId: null };
+    }
+    if (prepared.group) {
+      return {
+        mode: "group",
+        scoreOrPriority: prepared.priority ?? 5,
+        groupId: prepared.group
+      };
+    }
+    if (prepared.priority !== null && prepared.priority !== undefined) {
+      return { mode: "priority", scoreOrPriority: prepared.priority, groupId: null };
+    }
+    return { mode: "main", scoreOrPriority: 5, groupId: null };
+  }
+
+  /**
+   * Normalizes and validates repeatable job configuration.
+   */
+  _prepareRepeat(data, options) {
+    const repeat = options.repeat;
+    if (!repeat || typeof repeat !== "object" || Array.isArray(repeat)) {
+      throw new Error("repeat must be an object with 'every' or 'cron'");
+    }
+
+    const { every, cron, key, limit, startDate, endDate, immediately, tz } = repeat;
+    const hasEvery = every !== undefined && every !== null;
+    const hasCron = cron !== undefined && cron !== null;
+
+    if (hasEvery === hasCron) {
+      throw new Error("repeat must specify exactly one of 'every' or 'cron'");
+    }
+
+    if (hasEvery && (typeof every !== "number" || !Number.isFinite(every) || every <= 0)) {
+      throw new Error("repeat.every must be a positive number in milliseconds");
+    }
+
+    if (hasCron) {
+      parseCron(cron);
+    }
+
+    if (limit !== undefined && limit !== null) {
+      if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1) {
+        throw new Error("repeat.limit must be a positive integer");
+      }
+    }
+
+    const startMs = toTimestampMs(startDate, "repeat.startDate");
+    const endMs = toTimestampMs(endDate, "repeat.endDate");
+
+    const repeatKey =
+      key && typeof key === "string"
+        ? key
+        : createHash("sha256")
+            .update(JSON.stringify({ data, every: every ?? null, cron: cron ?? null, tz: tz ?? null }))
+            .digest("hex")
+            .slice(0, 16);
+
+    const now = Date.now();
+    let firstEpoch;
+    if (immediately) {
+      firstEpoch = startMs ? Math.max(now, startMs) : now;
+    } else if (hasEvery) {
+      firstEpoch = startMs ? Math.max(now, startMs) : now + every;
+    } else {
+      const ref = startMs ? Math.max(now, startMs - 1) : now;
+      firstEpoch = getNextCronTimestamp(cron, ref, { tz });
+    }
+
+    const { repeat: _ignored, ...baseOpts } = options;
+    const ttlSeconds =
+      repeat.ttlSeconds ??
+      options.ttlSeconds ??
+      Math.max(60, Math.ceil(((every || 60000) * 2) / 1000));
+
+    return {
+      repeatKey,
+      firstEpoch,
+      ttlSeconds,
+      endMs,
+      baseOpts,
+      spec: {
+        repeatKey,
+        data,
+        options: baseOpts,
+        every: hasEvery ? every : null,
+        cron: hasCron ? cron : null,
+        tz: tz || null,
+        limit: limit ?? null,
+        endDate: endMs,
+        ttlSeconds,
+        count: 1
+      }
     };
   }
 
@@ -633,8 +953,88 @@ class ResilientQueue extends EventEmitter {
    * Enqueue a new job atomically in a single Redis round-trip.
    */
   async enqueue(data, options = {}) {
-    const { job, isDelayed, executeAt, idempotencyKey, ttlSeconds } =
-      this._prepareJob(data, options);
+    if (options && options.repeat !== undefined && options.repeat !== null) {
+      const rep = this._prepareRepeat(data, options);
+      if (rep.endMs !== null && rep.firstEpoch > rep.endMs) {
+        return null;
+      }
+      await this.producer.hset(this.repeatsKey, rep.repeatKey, JSON.stringify(rep.spec));
+      return await this.enqueue(data, {
+        ...rep.baseOpts,
+        runAt: rep.firstEpoch,
+        idempotencyKey: `repeat:${rep.repeatKey}:${rep.firstEpoch}`,
+        ttlSeconds: rep.ttlSeconds,
+        _repeatKey: rep.repeatKey,
+        _repeatEpoch: rep.firstEpoch
+      });
+    }
+
+    const prepared = this._prepareJob(data, options);
+    const {
+      job,
+      isDelayed,
+      executeAt,
+      delayMs,
+      priority,
+      group,
+      dependsOn,
+      idempotencyKey,
+      ttlSeconds,
+      deduplicationMode
+    } = prepared;
+
+    if (dependsOn && dependsOn.length > 0) {
+      const { mode, scoreOrPriority, groupId } = this._resolveDispatchTarget(prepared);
+      const { mode: finalMode } = await this.idempotencyManager.enqueueWithDependencies(
+        job,
+        dependsOn,
+        mode,
+        scoreOrPriority,
+        groupId,
+        options
+      );
+      if (finalMode === "delayed" && executeAt !== null) {
+        await this._notifyDelayedScheduled(executeAt);
+      }
+      return job.id;
+    }
+
+    if (deduplicationMode === "debounce") {
+      const { action, jobId } = await this.idempotencyManager.debounceEnqueue(
+        idempotencyKey,
+        job,
+        executeAt,
+        delayMs,
+        ttlSeconds,
+        options
+      );
+      if (jobId !== job.id) {
+        this.customJobBackoffFns.delete(job.id);
+      }
+      if (action === "created" || action === "debounced") {
+        await this._notifyDelayedScheduled(executeAt);
+      }
+      return jobId;
+    }
+
+    if (deduplicationMode === "replace") {
+      const { mode, scoreOrPriority, groupId } = this._resolveDispatchTarget(prepared);
+      const { jobId } = await this.idempotencyManager.replaceEnqueue(
+        idempotencyKey,
+        job,
+        mode,
+        scoreOrPriority,
+        groupId,
+        ttlSeconds,
+        options
+      );
+      if (jobId !== job.id) {
+        this.customJobBackoffFns.delete(job.id);
+      } else if (isDelayed && executeAt !== null) {
+        await this._notifyDelayedScheduled(executeAt);
+      }
+      return jobId;
+    }
 
     if (isDelayed) {
       if (!idempotencyKey) {
@@ -663,6 +1063,44 @@ class ResilientQueue extends EventEmitter {
         await this._notifyDelayedScheduled(executeAt);
       }
 
+      return finalJobId;
+    }
+
+    if (group !== null) {
+      const effPriority = priority ?? 5;
+      if (!idempotencyKey) {
+        await this.idempotencyManager.enqueueGroup(job, group, effPriority, options);
+        return job.id;
+      }
+      const finalJobId = await this.idempotencyManager.registerAndEnqueueGroup(
+        idempotencyKey,
+        job,
+        group,
+        effPriority,
+        ttlSeconds,
+        options
+      );
+      if (finalJobId !== job.id) {
+        this.customJobBackoffFns.delete(job.id);
+      }
+      return finalJobId;
+    }
+
+    if (priority !== null) {
+      if (!idempotencyKey) {
+        await this.idempotencyManager.enqueuePriority(job, priority, options);
+        return job.id;
+      }
+      const finalJobId = await this.idempotencyManager.registerAndEnqueuePriority(
+        idempotencyKey,
+        job,
+        priority,
+        ttlSeconds,
+        options
+      );
+      if (finalJobId !== job.id) {
+        this.customJobBackoffFns.delete(job.id);
+      }
       return finalJobId;
     }
 
@@ -731,7 +1169,7 @@ class ResilientQueue extends EventEmitter {
     const pipeline = this.producer.pipeline();
 
     for (const item of prepared) {
-      const { job, isDelayed, executeAt, idempotencyKey, ttlSeconds } = item;
+      const { job, isDelayed, executeAt, priority, group, idempotencyKey, ttlSeconds } = item;
 
       if (isDelayed) {
         if (!idempotencyKey) {
@@ -749,6 +1187,34 @@ class ResilientQueue extends EventEmitter {
             idempotencyKey,
             job,
             executeAt,
+            ttlSeconds,
+            item
+          );
+        }
+      } else if (group !== null) {
+        const effPriority = priority ?? 5;
+        if (!idempotencyKey) {
+          this.idempotencyManager.appendEnqueueGroup(pipeline, job, group, effPriority, item);
+        } else {
+          this.idempotencyManager.appendRegisterAndEnqueueGroup(
+            pipeline,
+            idempotencyKey,
+            job,
+            group,
+            effPriority,
+            ttlSeconds,
+            item
+          );
+        }
+      } else if (priority !== null) {
+        if (!idempotencyKey) {
+          this.idempotencyManager.appendEnqueuePriority(pipeline, job, priority, item);
+        } else {
+          this.idempotencyManager.appendRegisterAndEnqueuePriority(
+            pipeline,
+            idempotencyKey,
+            job,
+            priority,
             ttlSeconds,
             item
           );
@@ -811,49 +1277,195 @@ class ResilientQueue extends EventEmitter {
   }
 
   /**
-   * Start processing jobs.
+   * Atomically enqueues a parent-child DAG flow where parents wait in
+   * "waiting-children" until all their children complete.
    */
-  async process(handler, options = {}) {
-    if (typeof handler !== "function") {
-      throw new Error("A handler function must be provided to process()");
+  async enqueueFlow(flowSpec) {
+    if (!flowSpec || typeof flowSpec !== "object" || Array.isArray(flowSpec)) {
+      throw new Error("flowSpec must be a flow object with data and optional children");
     }
 
-    const { concurrency = 1, jobTimeout = null, timeoutGracePeriod } = options;
+    const parents = [];
+    const leaves = [];
 
-    if (!Number.isInteger(concurrency) || concurrency < 1) {
-      throw new Error("Concurrency must be a positive integer");
+    const buildNode = (spec, parentId = null) => {
+      if (!spec || typeof spec !== "object" || !("data" in spec)) {
+        throw new Error("Each flow node must be an object with a 'data' property");
+      }
+
+      const { data, children, options: specOpts, opts: specOpts2, ...directOpts } = spec;
+      const mergedOpts = Object.assign(
+        {},
+        directOpts,
+        specOpts2 && typeof specOpts2 === "object" ? specOpts2 : {},
+        specOpts && typeof specOpts === "object" ? specOpts : {}
+      );
+      if (parentId) {
+        mergedOpts.parentId = parentId;
+      }
+
+      const prepared = this._prepareJob(data, mergedOpts);
+      const childNodes = Array.isArray(children) ? children : [];
+      const childResults = [];
+
+      if (childNodes.length > 0) {
+        const depIds = [];
+        for (const childSpec of childNodes) {
+          const childNode = buildNode(childSpec, prepared.job.id);
+          depIds.push(childNode.id);
+          childResults.push(childNode);
+        }
+        prepared.flowDeps = Array.from(
+          new Set([...(prepared.dependsOn || []), ...depIds])
+        );
+        prepared.job.dependsOn = prepared.flowDeps;
+        parents.push(prepared);
+      } else if (prepared.dependsOn && prepared.dependsOn.length > 0) {
+        prepared.flowDeps = prepared.dependsOn;
+        parents.push(prepared);
+      } else {
+        leaves.push(prepared);
+      }
+
+      return {
+        id: prepared.job.id,
+        jobId: prepared.job.id,
+        children: childResults
+      };
+    };
+
+    const tree = buildNode(flowSpec);
+    const pipeline = this.producer.pipeline();
+
+    // Register all parent nodes FIRST so dependents sets exist before leaves can execute.
+    for (const parent of parents) {
+      const { mode, scoreOrPriority, groupId } = this._resolveDispatchTarget(parent);
+      this.idempotencyManager.appendEnqueueWithDependencies(
+        pipeline,
+        parent.job,
+        parent.flowDeps,
+        mode,
+        scoreOrPriority,
+        groupId,
+        parent
+      );
     }
 
-    if (jobTimeout !== undefined && jobTimeout !== null) {
-      if (typeof jobTimeout !== "number" || !Number.isFinite(jobTimeout) || jobTimeout <= 0) {
-        throw new Error("jobTimeout must be a positive number");
+    let earliestDelayedAt = null;
+    for (const leaf of leaves) {
+      const { job, isDelayed, executeAt, priority, group, idempotencyKey, ttlSeconds } = leaf;
+      if (isDelayed) {
+        if (earliestDelayedAt === null || executeAt < earliestDelayedAt) {
+          earliestDelayedAt = executeAt;
+        }
+        if (!idempotencyKey) {
+          this.idempotencyManager.appendEnqueueDelayed(
+            pipeline,
+            this.delayedQueueKey,
+            job,
+            executeAt,
+            leaf
+          );
+        } else {
+          this.idempotencyManager.appendRegisterAndEnqueueDelayed(
+            pipeline,
+            this.delayedQueueKey,
+            idempotencyKey,
+            job,
+            executeAt,
+            ttlSeconds,
+            leaf
+          );
+        }
+      } else if (group !== null) {
+        const effPriority = priority ?? 5;
+        if (!idempotencyKey) {
+          this.idempotencyManager.appendEnqueueGroup(pipeline, job, group, effPriority, leaf);
+        } else {
+          this.idempotencyManager.appendRegisterAndEnqueueGroup(
+            pipeline,
+            idempotencyKey,
+            job,
+            group,
+            effPriority,
+            ttlSeconds,
+            leaf
+          );
+        }
+      } else if (priority !== null) {
+        if (!idempotencyKey) {
+          this.idempotencyManager.appendEnqueuePriority(pipeline, job, priority, leaf);
+        } else {
+          this.idempotencyManager.appendRegisterAndEnqueuePriority(
+            pipeline,
+            idempotencyKey,
+            job,
+            priority,
+            ttlSeconds,
+            leaf
+          );
+        }
+      } else {
+        if (!idempotencyKey) {
+          this.idempotencyManager.appendEnqueue(pipeline, this.mainQueueKey, job, leaf);
+        } else {
+          this.idempotencyManager.appendRegisterAndEnqueue(
+            pipeline,
+            this.mainQueueKey,
+            idempotencyKey,
+            job,
+            ttlSeconds,
+            leaf
+          );
+        }
       }
     }
 
-    if (timeoutGracePeriod !== undefined && timeoutGracePeriod !== null) {
-      if (
-        typeof timeoutGracePeriod !== "number" ||
-        !Number.isFinite(timeoutGracePeriod) ||
-        timeoutGracePeriod < 0
-      ) {
-        throw new Error("timeoutGracePeriod must be a non-negative number");
+    const results = await pipeline.exec();
+    if (!results) {
+      throw new Error("Pipeline execution failed: no results returned");
+    }
+    for (const [err] of results) {
+      if (err) throw err;
+    }
+
+    if (earliestDelayedAt !== null) {
+      await this._notifyDelayedScheduled(earliestDelayedAt);
+    }
+
+    return tree;
+  }
+
+  /**
+   * Sleeps for up to ms milliseconds, resolving early if stop() is called.
+   */
+  _sleepWithStop(ms) {
+    if (!this.isRunning || ms <= 0) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let timer = null;
+      const done = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve();
+      };
+      timer = setTimeout(done, ms);
+      if (timer.unref) {
+        timer.unref();
       }
-    }
+      if (this._stopSignalPromise) {
+        this._stopSignalPromise.then(done);
+      }
+    });
+  }
 
-    RetryManager.validateBackoffOptions(options);
-
-    if (this.isRunning) {
-      throw new Error("Queue is already processing");
-    }
-
-    this.isRunning = true;
-    this.workerCount = concurrency;
-    this.activeJobs = new Set();
-
-    // Start Pub/Sub control subscriber and sync initial pause state
-    this._controlSubscriberPromise = this._startControlSubscriber();
-
-    // Adaptive delayed retry promotion scheduler
+  /**
+   * Starts the adaptive delayed scheduler and stalled-job recovery scheduler.
+   */
+  _startSchedulers() {
     if (this.retryScheduler) {
       clearTimeout(this.retryScheduler);
       this.retryScheduler = null;
@@ -927,7 +1539,6 @@ class ResilientQueue extends EventEmitter {
     this._promoteRetriesFn = promoteRetries;
     this.retryScheduler = setTimeout(promoteRetries, 0);
 
-    // Stalled jobs recovery scheduler
     if (this.stalledScheduler) {
       clearTimeout(this.stalledScheduler);
       this.stalledScheduler = null;
@@ -966,6 +1577,300 @@ class ResilientQueue extends EventEmitter {
     };
 
     this.stalledScheduler = setTimeout(promoteStalled, 0);
+  }
+
+  /**
+   * Attaches live job helper methods (updateProgress, log, getChildrenValues).
+   */
+  _attachJobMethods(job) {
+    job.updateProgress = async (progress) => {
+      try {
+        await this.jobStateManager.updateProgress(job.id, progress);
+        job.progress = progress;
+        this._safeEmit("progress", job, progress);
+      } catch (err) {
+        this._safeEmit("error", err);
+        throw err;
+      }
+    };
+
+    job.log = async (message) => {
+      try {
+        const msgStr =
+          typeof message === "string"
+            ? message
+            : JobStateManager.safeStringify(message) || String(message);
+        await this.jobStateManager.addJobLog(job.id, msgStr, this.maxLogEntries);
+        if (!Array.isArray(job.logs)) {
+          job.logs = [];
+        }
+        job.logs.push(msgStr);
+        if (job.logs.length > this.maxLogEntries) {
+          job.logs = job.logs.slice(-this.maxLogEntries);
+        }
+        this._safeEmit("log", job, msgStr);
+      } catch (err) {
+        this._safeEmit("error", err);
+        throw err;
+      }
+    };
+
+    job.getChildrenValues = async () => {
+      return await this.jobStateManager.getChildrenValues(job.id);
+    };
+  }
+
+  /**
+   * Hydrates one or more dequeued entries in a single Redis pipeline.
+   */
+  async _hydrateDequeuedJobs(entries) {
+    if (!entries || entries.length === 0) {
+      return [];
+    }
+
+    const legacySlots = [];
+    const idSlots = [];
+
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const trimmed = typeof entry === "string" ? entry.trimStart() : "";
+      if (trimmed.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(entry);
+          if (parsed && typeof parsed === "object" && parsed.id) {
+            legacySlots.push({ idx: i, entry, job: parsed });
+            continue;
+          }
+        } catch {
+          // treat invalid JSON as missing
+        }
+        legacySlots.push({ idx: i, entry, job: null });
+      } else {
+        idSlots.push({ idx: i, entry, jobId: String(entry) });
+      }
+    }
+
+    const hydrated = new Array(entries.length).fill(null);
+
+    if (legacySlots.length > 0) {
+      for (const slot of legacySlots) {
+        if (!slot.job) continue;
+        const meta = await this.stalledJobManager.getStalledMetadata(slot.job.id);
+        if (meta) {
+          slot.job.stalledCount = meta.stalledCount;
+          slot.job.lastStalledAt = meta.lastStalledAt;
+          if (meta.attempt !== undefined) {
+            slot.job.attempt = meta.attempt;
+          }
+        } else {
+          slot.job.stalledCount = slot.job.stalledCount || 0;
+        }
+        hydrated[slot.idx] = slot.job;
+      }
+    }
+
+    if (idSlots.length > 0) {
+      const pipeline = this.producer.pipeline();
+      for (const slot of idSlots) {
+        pipeline.hgetall(this.jobStateManager.jobKey(slot.jobId));
+        pipeline.hget(this.stalledJobManager.stalledMetaKey, slot.jobId);
+      }
+      const results = await pipeline.exec();
+      if (results) {
+        for (let i = 0; i < idSlots.length; i++) {
+          const slot = idSlots[i];
+          const [hashErr, rawHash] = results[i * 2] || [];
+          const [metaErr, rawMeta] = results[i * 2 + 1] || [];
+
+          if (hashErr || !rawHash || Object.keys(rawHash).length === 0 || !rawHash.id) {
+            continue;
+          }
+
+          const job = this.jobStateManager.deserializeJobHash(rawHash);
+          if (!job) continue;
+
+          if (!metaErr && rawMeta) {
+            try {
+              const meta = JSON.parse(rawMeta);
+              if (meta) {
+                job.stalledCount = meta.stalledCount;
+                job.lastStalledAt = meta.lastStalledAt;
+                if (meta.attempt !== undefined) {
+                  job.attempt = meta.attempt;
+                }
+              }
+            } catch {
+              // ignore malformed metadata
+            }
+          } else {
+            job.stalledCount = job.stalledCount || 0;
+          }
+
+          hydrated[slot.idx] = job;
+        }
+      }
+    }
+
+    return hydrated;
+  }
+
+  /**
+   * Schedules the next occurrence of a repeatable/cron job using a deterministic idempotencyKey.
+   */
+  async _scheduleNextRepeat(job) {
+    if (!job || !job.repeatKey || job.attempt !== 0 || job.stalledCount) {
+      return;
+    }
+
+    try {
+      const rawSpec = await this.producer.hget(this.repeatsKey, job.repeatKey);
+      if (!rawSpec) {
+        return;
+      }
+
+      const spec = JSON.parse(rawSpec);
+      const nextCount = (spec.count || 1) + 1;
+      if (spec.limit && nextCount > spec.limit) {
+        await this.producer.hdel(this.repeatsKey, job.repeatKey);
+        return;
+      }
+
+      const now = Date.now();
+      let nextEpoch;
+      if (spec.every) {
+        nextEpoch = (job.repeatEpoch || now) + spec.every;
+        if (nextEpoch <= now) {
+          nextEpoch = now + spec.every;
+        }
+      } else if (spec.cron) {
+        const ref = Math.max(now, job.repeatEpoch || now);
+        nextEpoch = getNextCronTimestamp(spec.cron, ref, { tz: spec.tz });
+      } else {
+        return;
+      }
+
+      if (spec.endDate && nextEpoch > spec.endDate) {
+        await this.producer.hdel(this.repeatsKey, job.repeatKey);
+        return;
+      }
+
+      spec.count = nextCount;
+      await this.producer.hset(this.repeatsKey, job.repeatKey, JSON.stringify(spec));
+
+      await this.enqueue(spec.data, {
+        ...(spec.options || {}),
+        runAt: nextEpoch,
+        idempotencyKey: `repeat:${job.repeatKey}:${nextEpoch}`,
+        ttlSeconds: spec.ttlSeconds,
+        _repeatKey: job.repeatKey,
+        _repeatEpoch: nextEpoch
+      });
+    } catch (err) {
+      this._safeEmit("error", err);
+    }
+  }
+
+  /**
+   * Marks a job as completed, handles unlockOnComplete, repeat scheduling, and parent dependencies.
+   */
+  async _settleJobCompleted(job, result) {
+    job.state = "completed";
+    job.result = result;
+    job.returnValue = result;
+    job.completedAt = Date.now();
+    this.customJobBackoffFns.delete(job.id);
+
+    await this.jobStateManager.transitionToCompleted(
+      job.id,
+      result,
+      job.removeOnComplete
+    );
+
+    if (job.unlockOnComplete && job.idempotencyKey) {
+      await this.idempotencyManager.releaseIdempotencyKey(job.idempotencyKey, job.id);
+    }
+
+    const unblocked = await this.idempotencyManager.completeChildDependencies(job.id, result);
+    for (const parent of unblocked) {
+      if (parent.status === 2 && parent.executeAt !== null) {
+        await this._notifyDelayedScheduled(parent.executeAt);
+      }
+    }
+
+    if (job.repeatKey) {
+      await this._scheduleNextRepeat(job);
+    }
+
+    this._safeEmit("completed", job, result);
+  }
+
+  /**
+   * Marks a job as cancelled without triggering retries or DLQ.
+   */
+  async _settleJobCancelled(job) {
+    job.state = "cancelled";
+    job.isCancelled = true;
+    job.cancelledAt = Date.now();
+    this.customJobBackoffFns.delete(job.id);
+    await this.jobStateManager.transitionToCancelled(job.id, job.cancellationReason);
+    if (job.idempotencyKey) {
+      await this.idempotencyManager.releaseIdempotencyKey(job.idempotencyKey, job.id);
+    }
+    this._safeEmit("cancelled", job);
+  }
+
+  /**
+   * Start processing jobs.
+   */
+  async process(handler, options = {}) {
+    if (typeof handler !== "function") {
+      throw new Error("A handler function must be provided to process()");
+    }
+
+    const { concurrency = 1, jobTimeout = null, timeoutGracePeriod } = options;
+
+    if (!Number.isInteger(concurrency) || concurrency < 1) {
+      throw new Error("Concurrency must be a positive integer");
+    }
+
+    if (jobTimeout !== undefined && jobTimeout !== null) {
+      if (typeof jobTimeout !== "number" || !Number.isFinite(jobTimeout) || jobTimeout <= 0) {
+        throw new Error("jobTimeout must be a positive number");
+      }
+    }
+
+    if (timeoutGracePeriod !== undefined && timeoutGracePeriod !== null) {
+      if (
+        typeof timeoutGracePeriod !== "number" ||
+        !Number.isFinite(timeoutGracePeriod) ||
+        timeoutGracePeriod < 0
+      ) {
+        throw new Error("timeoutGracePeriod must be a non-negative number");
+      }
+    }
+
+    const effectiveRateLimiter =
+      options.rateLimiter !== undefined
+        ? validateRateLimiter(options.rateLimiter)
+        : this.rateLimiter;
+
+    RetryManager.validateBackoffOptions(options);
+
+    if (this.isRunning) {
+      throw new Error("Queue is already processing");
+    }
+
+    this.isRunning = true;
+    this.workerCount = concurrency;
+    this.activeJobs = new Set();
+    this._activeAbortControllers = new Set();
+    this._activeJobEntries = new Map();
+    this._stopSignalPromise = new Promise((resolve) => {
+      this._stopSignalResolve = resolve;
+    });
+
+    this._controlSubscriberPromise = this._startControlSubscriber();
+    this._startSchedulers();
 
     const executeJob = async (job, abortController) => {
       if (this.customJobBackoffFns.has(job.id)) {
@@ -997,32 +1902,28 @@ class ResilientQueue extends EventEmitter {
       const gracePeriodMs =
         options.timeoutGracePeriod ?? this.timeoutGracePeriod;
 
-      let completedEmitted = false;
-      let failedEmitted = false;
+      let settled = false;
 
       if (!timeoutMs || timeoutMs <= 0) {
         try {
           const result = await handler(job);
-          if (!job.isLeaseLost && !completedEmitted) {
-            completedEmitted = true;
-            job.state = "completed";
-            job.result = result;
-            job.returnValue = result;
-            job.completedAt = Date.now();
-            this.customJobBackoffFns.delete(job.id);
-            await this.jobStateManager.transitionToCompleted(
-              job.id,
-              result,
-              job.removeOnComplete
-            );
-            this._safeEmit("completed", job, result);
+          if (job.isCancelled) {
+            settled = true;
+            await this._settleJobCancelled(job);
+          } else if (!job.isLeaseLost && !settled) {
+            settled = true;
+            await this._settleJobCompleted(job, result);
           }
         } catch (error) {
-          if (!job.isLeaseLost && !failedEmitted) {
-            failedEmitted = true;
+          if (job.isCancelled) {
+            settled = true;
+            await this._settleJobCancelled(job);
+          } else if (!job.isLeaseLost && !settled) {
+            settled = true;
             job.state = "failed";
             job.failedAt = Date.now();
-            job.failureReason = error?.message || (typeof error === "string" ? error : "Unknown error");
+            job.failureReason =
+              error?.message || (typeof error === "string" ? error : "Unknown error");
             this._safeEmit("failed", job, error);
             await this.retryManager.handleFailure(job, error, options);
           }
@@ -1061,32 +1962,30 @@ class ResilientQueue extends EventEmitter {
 
       try {
         const result = await Promise.race([handlerPromise, timeoutPromise]);
-        if (!job.isLeaseLost && !timedOut && !completedEmitted) {
-          completedEmitted = true;
-          job.state = "completed";
-          job.result = result;
-          job.returnValue = result;
-          job.completedAt = Date.now();
-          this.customJobBackoffFns.delete(job.id);
-          await this.jobStateManager.transitionToCompleted(
-            job.id,
-            result,
-            job.removeOnComplete
-          );
-          this._safeEmit("completed", job, result);
+        if (job.isCancelled) {
+          settled = true;
+          await this._settleJobCancelled(job);
+        } else if (!job.isLeaseLost && !timedOut && !settled) {
+          settled = true;
+          await this._settleJobCompleted(job, result);
         }
       } catch (error) {
-        if (!job.isLeaseLost && !failedEmitted) {
-          failedEmitted = true;
+        if (job.isCancelled) {
+          settled = true;
+          await this._settleJobCancelled(job);
+          return;
+        }
+
+        if (!job.isLeaseLost && !settled) {
+          settled = true;
           job.state = "failed";
           job.failedAt = Date.now();
-          job.failureReason = error?.message || (typeof error === "string" ? error : "Unknown error");
+          job.failureReason =
+            error?.message || (typeof error === "string" ? error : "Unknown error");
           this._safeEmit("failed", job, error);
         }
 
         if (timedOut && gracePeriodMs > 0) {
-          // Wait briefly (bounded by timeoutGracePeriod) for cooperative handler cleanup
-          // before releasing the concurrency slot and scheduling retry/DLQ.
           let graceTimer = null;
           try {
             await Promise.race([
@@ -1106,7 +2005,7 @@ class ResilientQueue extends EventEmitter {
           }
         }
 
-        if (!job.isLeaseLost) {
+        if (!job.isLeaseLost && !job.isCancelled) {
           await this.retryManager.handleFailure(job, error, options);
         }
       } finally {
@@ -1119,94 +2018,55 @@ class ResilientQueue extends EventEmitter {
       }
     };
 
-    const hydrateDequeuedJob = async (dequeuedEntry) => {
-      const trimmed = typeof dequeuedEntry === "string" ? dequeuedEntry.trimStart() : "";
-      if (trimmed.startsWith("{")) {
-        try {
-          const parsed = JSON.parse(dequeuedEntry);
-          if (parsed && typeof parsed === "object" && parsed.id) {
-            const meta = await this.stalledJobManager.getStalledMetadata(parsed.id);
-            if (meta) {
-              parsed.stalledCount = meta.stalledCount;
-              parsed.lastStalledAt = meta.lastStalledAt;
-              if (meta.attempt !== undefined) {
-                parsed.attempt = meta.attempt;
-              }
-            } else {
-              parsed.stalledCount = parsed.stalledCount || 0;
-            }
-            return parsed;
-          }
-        } catch {
-          return null;
-        }
-      }
-
-      const jobId = String(dequeuedEntry);
-      const pipeline = this.producer.pipeline();
-      pipeline.hgetall(this.jobStateManager.jobKey(jobId));
-      pipeline.hget(this.stalledJobManager.stalledMetaKey, jobId);
-
-      const results = await pipeline.exec();
-      if (!results) return null;
-
-      const [hashErr, rawHash] = results[0] || [];
-      const [metaErr, rawMeta] = results[1] || [];
-
-      if (hashErr || !rawHash || Object.keys(rawHash).length === 0 || !rawHash.id) {
-        return null;
-      }
-
-      const job = this.jobStateManager.deserializeJobHash(rawHash);
-      if (!job) return null;
-
-      if (!metaErr && rawMeta) {
-        try {
-          const meta = JSON.parse(rawMeta);
-          if (meta) {
-            job.stalledCount = meta.stalledCount;
-            job.lastStalledAt = meta.lastStalledAt;
-            if (meta.attempt !== undefined) {
-              job.attempt = meta.attempt;
-            }
-          }
-        } catch {
-          // ignore malformed metadata
-        }
-      } else {
-        job.stalledCount = job.stalledCount || 0;
-      }
-
-      return job;
-    };
-
     const runFetcher = async () => {
       await this._controlSubscriberPromise;
 
       while (this.isRunning) {
-        // Wait if in-memory concurrency limit is reached
         if (this.activeJobs.size >= concurrency) {
-          await Promise.race(Array.from(this.activeJobs));
+          await Promise.race([
+            ...Array.from(this.activeJobs),
+            this._stopSignalPromise
+          ]);
           continue;
         }
 
-        // In-memory pause check updated via Pub/Sub (zero Redis round-trips)
         if (this._isLocallyPaused) {
           await this._waitForResume();
           continue;
         }
 
         try {
-          // Timeout = 1 second for graceful shutdown.
-          // Atomically moves job ID from rq:main to rq:active
-          const dequeuedEntry = await this.stalledJobManager.dequeue(
-            this.consumer,
-            1
-          );
+          const dequeued = await this.stalledJobManager.dequeueBatch({
+            batchSize: 1,
+            rateLimiter: effectiveRateLimiter,
+            uniqueNonce: randomUUID()
+          });
 
-          if (!dequeuedEntry) {
+          if (!this.isRunning) {
+            if (dequeued.status === "jobs" && dequeued.jobs.length > 0) {
+              await execLua(
+                this.producer,
+                "rqRollbackPausedJob",
+                ROLLBACK_PAUSED_JOB_SPEC,
+                [this.activeQueueKey, this.mainQueueKey],
+                [dequeued.jobs[0]]
+              ).catch(() => {});
+            }
+            break;
+          }
+
+          if (dequeued.status === "rate_limited") {
+            this._safeEmit("rateLimited", { scope: "queue", waitMs: dequeued.waitMs });
+            await this._sleepWithStop(Math.min(dequeued.waitMs, 1000));
             continue;
           }
+
+          if (dequeued.status === "empty" || dequeued.jobs.length === 0) {
+            await this.stalledJobManager.waitForNotification(this.consumer, 1);
+            continue;
+          }
+
+          const dequeuedEntry = dequeued.jobs[0];
 
           if (this._isLocallyPaused) {
             try {
@@ -1224,22 +2084,45 @@ class ResilientQueue extends EventEmitter {
             continue;
           }
 
-          const job = await hydrateDequeuedJob(dequeuedEntry);
+          const hydratedList = await this._hydrateDequeuedJobs([dequeuedEntry]);
+          const job = hydratedList[0];
           if (!job) {
             await this.stalledJobManager.removeFromActive(dequeuedEntry);
             continue;
           }
 
-          // Generate per-dequeue fencing token
+          // Keyed rate limiter check before acquiring lock / starting execution
+          if (effectiveRateLimiter && effectiveRateLimiter.groupKey) {
+            const rlGroupVal = await effectiveRateLimiter.groupKey(job);
+            if (rlGroupVal !== undefined && rlGroupVal !== null && rlGroupVal !== "") {
+              const rlRes = await this.stalledJobManager.checkAndDeferKeyedRateLimit(
+                job.id,
+                String(rlGroupVal),
+                effectiveRateLimiter.max,
+                effectiveRateLimiter.duration,
+                `${job.id}:${randomUUID()}`
+              );
+              if (!rlRes.allowed) {
+                await this._notifyDelayedScheduled(rlRes.executeAt);
+                this._safeEmit("rateLimited", {
+                  scope: "key",
+                  key: String(rlGroupVal),
+                  job,
+                  waitMs: rlRes.waitMs
+                });
+                continue;
+              }
+            }
+          }
+
           const lockToken = randomUUID();
           job.lockToken = lockToken;
 
-          // Surface lease loss to the handler using AbortController and flags
           const abortController = new AbortController();
           job.signal = abortController.signal;
           job.isLeaseLost = false;
+          job.isCancelled = false;
 
-          // Acquire lock with fencing token and transition job to 'active' in a single pipeline
           const startedAt = Date.now();
           const jobKey = this.jobStateManager.jobKey(job.id);
           const initPipeline = this.producer.pipeline();
@@ -1261,31 +2144,31 @@ class ResilientQueue extends EventEmitter {
           job.progress = job.progress !== undefined ? job.progress : 0;
           job.startedAt = startedAt;
 
-          // Attach asynchronous updateProgress method
-          job.updateProgress = async (progress) => {
-            try {
-              await this.jobStateManager.updateProgress(job.id, progress);
-              job.progress = progress;
-              this._safeEmit("progress", job, progress);
-            } catch (err) {
-              this._safeEmit("error", err);
-              throw err;
-            }
-          };
+          this._attachJobMethods(job);
+          this._activeAbortControllers.add(abortController);
+          this._activeJobEntries.set(job.id, { job, abortController });
 
-          // Start heartbeat with fencing token and lease loss callback
-          this.stalledJobManager.startHeartbeat(job.id, lockToken, () => {
-            job.isLeaseLost = true;
-            if (!abortController.signal.aborted) {
-              abortController.abort(
-                new Error(
-                  "Job lease lost: lock expired or was recovered as stalled by another worker"
-                )
-              );
+          this.stalledJobManager.startHeartbeat(
+            job.id,
+            lockToken,
+            () => {
+              job.isLeaseLost = true;
+              if (!abortController.signal.aborted) {
+                abortController.abort(
+                  new Error(
+                    "Job lease lost: lock expired or was recovered as stalled by another worker"
+                  )
+                );
+              }
+            },
+            () => {
+              job.isCancelled = true;
+              if (!abortController.signal.aborted) {
+                abortController.abort(new JobCancelledError("Job was cancelled"));
+              }
             }
-          });
+          );
 
-          // Dispatch job to the in-memory pool
           let jobPromise;
           jobPromise = (async () => {
             try {
@@ -1295,6 +2178,8 @@ class ResilientQueue extends EventEmitter {
                 console.error("Worker encountered an error:", error);
               }
             } finally {
+              this._activeAbortControllers.delete(abortController);
+              this._activeJobEntries.delete(job.id);
               try {
                 await this.stalledJobManager.releaseLock(dequeuedEntry, job.id, lockToken);
               } catch (cleanupError) {
@@ -1322,14 +2207,447 @@ class ResilientQueue extends EventEmitter {
   }
 
   /**
-   * Stop the worker loop and wait for in-flight tasks to finish.
+   * Starts batch worker processing, delivering arrays of up to `batchSize` jobs
+   * to the handler, waiting up to `maxWaitMs` to fill partial batches.
    */
-  async stop() {
+  async processBatch(handler, options = {}) {
+    if (typeof handler !== "function") {
+      throw new Error("A handler function must be provided to processBatch()");
+    }
+
+    const {
+      batchSize = 10,
+      maxWaitMs = 250,
+      concurrency = 1,
+      jobTimeout = null,
+      timeoutGracePeriod
+    } = options;
+
+    if (!Number.isInteger(batchSize) || batchSize < 1) {
+      throw new Error("batchSize must be a positive integer");
+    }
+
+    if (typeof maxWaitMs !== "number" || !Number.isFinite(maxWaitMs) || maxWaitMs < 0) {
+      throw new Error("maxWaitMs must be a non-negative number");
+    }
+
+    if (!Number.isInteger(concurrency) || concurrency < 1) {
+      throw new Error("Concurrency must be a positive integer");
+    }
+
+    if (jobTimeout !== undefined && jobTimeout !== null) {
+      if (typeof jobTimeout !== "number" || !Number.isFinite(jobTimeout) || jobTimeout <= 0) {
+        throw new Error("jobTimeout must be a positive number");
+      }
+    }
+
+    if (timeoutGracePeriod !== undefined && timeoutGracePeriod !== null) {
+      if (
+        typeof timeoutGracePeriod !== "number" ||
+        !Number.isFinite(timeoutGracePeriod) ||
+        timeoutGracePeriod < 0
+      ) {
+        throw new Error("timeoutGracePeriod must be a non-negative number");
+      }
+    }
+
+    const effectiveRateLimiter =
+      options.rateLimiter !== undefined
+        ? validateRateLimiter(options.rateLimiter)
+        : this.rateLimiter;
+
+    RetryManager.validateBackoffOptions(options);
+
+    if (this.isRunning) {
+      throw new Error("Queue is already processing");
+    }
+
+    this.isRunning = true;
+    this.workerCount = concurrency;
+    this.activeJobs = new Set();
+    this._activeAbortControllers = new Set();
+    this._activeJobEntries = new Map();
+    this._stopSignalPromise = new Promise((resolve) => {
+      this._stopSignalResolve = resolve;
+    });
+
+    this._controlSubscriberPromise = this._startControlSubscriber();
+    this._startSchedulers();
+
+    const executeBatch = async (batchEntries, batchJobs, abortController) => {
+      const eligible = [];
+      for (let i = 0; i < batchJobs.length; i++) {
+        const job = batchJobs[i];
+        if (this.customJobBackoffFns.has(job.id)) {
+          job._customBackoffFn = this.customJobBackoffFns.get(job.id);
+        }
+        let shouldProceed = true;
+        if (job.attempt === 0 && !job.stalledCount) {
+          shouldProceed = await this.idempotencyManager.shouldProcess(
+            job.idempotencyKey,
+            job.ttlSeconds,
+            job.id
+          );
+        }
+        if (shouldProceed) {
+          eligible.push(job);
+        }
+      }
+
+      if (eligible.length === 0) {
+        return;
+      }
+
+      const timeoutMs = options.jobTimeout ?? this.jobTimeout ?? null;
+      const gracePeriodMs = options.timeoutGracePeriod ?? this.timeoutGracePeriod;
+
+      let timeoutTimer = null;
+      let timedOut = false;
+
+      let handlerPromise;
+      try {
+        handlerPromise = Promise.resolve().then(() => handler(eligible));
+      } catch (syncError) {
+        handlerPromise = Promise.reject(syncError);
+      }
+      handlerPromise.catch(() => {});
+
+      try {
+        let rawResults;
+        if (timeoutMs && timeoutMs > 0) {
+          const timeoutPromise = new Promise((_, reject) => {
+            timeoutTimer = setTimeout(() => {
+              timedOut = true;
+              const timeoutErr = new JobTimeoutError(
+                `Batch execution timed out after ${timeoutMs}ms`,
+                timeoutMs
+              );
+              for (const job of eligible) {
+                job.isTimedOut = true;
+              }
+              if (abortController && !abortController.signal.aborted) {
+                abortController.abort(timeoutErr);
+              }
+              reject(timeoutErr);
+            }, timeoutMs);
+          });
+          rawResults = await Promise.race([handlerPromise, timeoutPromise]);
+        } else {
+          rawResults = await handlerPromise;
+        }
+
+        const perJobResults =
+          Array.isArray(rawResults) && rawResults.length === eligible.length
+            ? rawResults
+            : null;
+
+        for (let i = 0; i < eligible.length; i++) {
+          const job = eligible[i];
+          if (job.isCancelled) {
+            await this._settleJobCancelled(job);
+          } else if (!job.isLeaseLost && !timedOut) {
+            const jobResult = perJobResults ? perJobResults[i] : rawResults;
+            await this._settleJobCompleted(job, jobResult);
+          }
+        }
+      } catch (error) {
+        for (const job of eligible) {
+          if (job.isCancelled) {
+            await this._settleJobCancelled(job);
+          } else if (!job.isLeaseLost) {
+            job.state = "failed";
+            job.failedAt = Date.now();
+            job.failureReason =
+              error?.message || (typeof error === "string" ? error : "Unknown error");
+            this._safeEmit("failed", job, error);
+          }
+        }
+
+        if (timedOut && gracePeriodMs > 0) {
+          let graceTimer = null;
+          try {
+            await Promise.race([
+              handlerPromise,
+              new Promise((resolve) => {
+                graceTimer = setTimeout(resolve, gracePeriodMs);
+                if (graceTimer.unref) graceTimer.unref();
+              })
+            ]).catch(() => {});
+          } finally {
+            if (graceTimer) clearTimeout(graceTimer);
+          }
+        }
+
+        for (const job of eligible) {
+          if (!job.isLeaseLost && !job.isCancelled) {
+            await this.retryManager.handleFailure(job, error, options);
+          }
+        }
+      } finally {
+        if (timeoutTimer) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = null;
+        }
+        for (const job of eligible) {
+          this.stalledJobManager.stopHeartbeat(job.id);
+        }
+      }
+    };
+
+    const runBatchFetcher = async () => {
+      await this._controlSubscriberPromise;
+
+      while (this.isRunning) {
+        if (this.activeJobs.size >= concurrency) {
+          await Promise.race([
+            ...Array.from(this.activeJobs),
+            this._stopSignalPromise
+          ]);
+          continue;
+        }
+
+        if (this._isLocallyPaused) {
+          await this._waitForResume();
+          continue;
+        }
+
+        try {
+          const collectedIds = [];
+          const firstPop = await this.stalledJobManager.dequeueBatch({
+            batchSize,
+            rateLimiter: effectiveRateLimiter,
+            uniqueNonce: randomUUID()
+          });
+
+          if (firstPop.status === "rate_limited") {
+            this._safeEmit("rateLimited", { scope: "queue", waitMs: firstPop.waitMs });
+            await this._sleepWithStop(Math.min(firstPop.waitMs, 1000));
+            continue;
+          }
+
+          if (firstPop.status === "empty" || firstPop.jobs.length === 0) {
+            await this.stalledJobManager.waitForNotification(this.consumer, 1);
+            continue;
+          }
+
+          collectedIds.push(...firstPop.jobs);
+
+          if (collectedIds.length < batchSize && maxWaitMs > 0 && this.isRunning && !this._isLocallyPaused) {
+            const deadline = Date.now() + maxWaitMs;
+            while (
+              collectedIds.length < batchSize &&
+              this.isRunning &&
+              !this._isLocallyPaused
+            ) {
+              const remainingMs = deadline - Date.now();
+              if (remainingMs <= 0) break;
+
+              const waitSec = Math.max(0.01, remainingMs / 1000);
+              await this.stalledJobManager.waitForNotification(this.consumer, waitSec);
+
+              if (!this.isRunning || this._isLocallyPaused) break;
+
+              const morePop = await this.stalledJobManager.dequeueBatch({
+                batchSize: batchSize - collectedIds.length,
+                rateLimiter: effectiveRateLimiter,
+                uniqueNonce: randomUUID()
+              });
+
+              if (morePop.status === "rate_limited") {
+                break;
+              }
+              if (morePop.status === "jobs" && morePop.jobs.length > 0) {
+                collectedIds.push(...morePop.jobs);
+              }
+            }
+          }
+
+          if (this._isLocallyPaused) {
+            for (const entry of collectedIds) {
+              await execLua(
+                this.producer,
+                "rqRollbackPausedJob",
+                ROLLBACK_PAUSED_JOB_SPEC,
+                [this.activeQueueKey, this.mainQueueKey],
+                [entry]
+              ).catch(() => {});
+            }
+            await this._waitForResume();
+            continue;
+          }
+
+          const hydrated = await this._hydrateDequeuedJobs(collectedIds);
+          const validPairs = [];
+          for (let i = 0; i < collectedIds.length; i++) {
+            const entry = collectedIds[i];
+            const job = hydrated[i];
+            if (!job) {
+              await this.stalledJobManager.removeFromActive(entry);
+              continue;
+            }
+            if (effectiveRateLimiter && effectiveRateLimiter.groupKey) {
+              const rlGroupVal = await effectiveRateLimiter.groupKey(job);
+              if (rlGroupVal !== undefined && rlGroupVal !== null && rlGroupVal !== "") {
+                const rlRes = await this.stalledJobManager.checkAndDeferKeyedRateLimit(
+                  job.id,
+                  String(rlGroupVal),
+                  effectiveRateLimiter.max,
+                  effectiveRateLimiter.duration,
+                  `${job.id}:${randomUUID()}`
+                );
+                if (!rlRes.allowed) {
+                  await this._notifyDelayedScheduled(rlRes.executeAt);
+                  this._safeEmit("rateLimited", {
+                    scope: "key",
+                    key: String(rlGroupVal),
+                    job,
+                    waitMs: rlRes.waitMs
+                  });
+                  continue;
+                }
+              }
+            }
+            validPairs.push({ entry, job });
+          }
+
+          if (validPairs.length === 0) {
+            continue;
+          }
+
+          const abortController = new AbortController();
+          const startedAt = Date.now();
+          const initPipeline = this.producer.pipeline();
+          const activeMeta = [];
+
+          for (const { entry, job } of validPairs) {
+            const lockToken = randomUUID();
+            job.lockToken = lockToken;
+            job.signal = abortController.signal;
+            job.isLeaseLost = false;
+            job.isCancelled = false;
+            job.state = "active";
+            job.progress = job.progress !== undefined ? job.progress : 0;
+            job.startedAt = startedAt;
+            this._attachJobMethods(job);
+
+            const jobKey = this.jobStateManager.jobKey(job.id);
+            initPipeline.hset(this.stalledJobManager.tokensKey, job.id, lockToken);
+            initPipeline.zadd(
+              this.stalledJobManager.locksKey,
+              startedAt + this.stalledJobManager.lockDuration,
+              job.id
+            );
+            initPipeline.hset(jobKey, {
+              state: "active",
+              startedAt: String(startedAt),
+              attempt: String(job.attempt)
+            });
+            initPipeline.persist(jobKey);
+
+            activeMeta.push({ entry, job, lockToken });
+            this._activeJobEntries.set(job.id, { job, abortController });
+          }
+
+          await initPipeline.exec();
+          this._activeAbortControllers.add(abortController);
+
+          for (const { job, lockToken } of activeMeta) {
+            this.stalledJobManager.startHeartbeat(
+              job.id,
+              lockToken,
+              () => {
+                job.isLeaseLost = true;
+                if (!abortController.signal.aborted) {
+                  abortController.abort(
+                    new Error(
+                      "Job lease lost: lock expired or was recovered as stalled by another worker"
+                    )
+                  );
+                }
+              },
+              () => {
+                job.isCancelled = true;
+                if (!abortController.signal.aborted) {
+                  abortController.abort(new JobCancelledError("Job was cancelled"));
+                }
+              }
+            );
+          }
+
+          let batchPromise;
+          batchPromise = (async () => {
+            try {
+              await executeBatch(
+                activeMeta.map((m) => m.entry),
+                activeMeta.map((m) => m.job),
+                abortController
+              );
+            } catch (error) {
+              if (this.isRunning) {
+                console.error("Batch worker encountered an error:", error);
+              }
+            } finally {
+              this._activeAbortControllers.delete(abortController);
+              for (const { entry, job, lockToken } of activeMeta) {
+                this._activeJobEntries.delete(job.id);
+                try {
+                  await this.stalledJobManager.releaseLock(entry, job.id, lockToken);
+                } catch (cleanupError) {
+                  if (this.isRunning) {
+                    console.error("Failed to release stalled job lock:", cleanupError);
+                  }
+                }
+              }
+              this.activeJobs.delete(batchPromise);
+            }
+          })();
+
+          this.activeJobs.add(batchPromise);
+        } catch (error) {
+          if (this.isRunning) {
+            console.error("Batch worker encountered an error:", error);
+          }
+        }
+      }
+    };
+
+    this.fetcherPromise = runBatchFetcher();
+    this.workers = [this.fetcherPromise];
+
+    await this._controlSubscriberPromise;
+  }
+
+  /**
+   * Validates shutdown timeoutMs option.
+   */
+  _validateShutdownOptions(options = {}) {
+    const { timeoutMs = 10000 } = options || {};
+    if (timeoutMs !== undefined && timeoutMs !== null) {
+      if (typeof timeoutMs !== "number" || Number.isNaN(timeoutMs) || timeoutMs < 0) {
+        throw new Error("timeoutMs must be a non-negative number");
+      }
+    }
+    return timeoutMs;
+  }
+
+  /**
+   * Stop the worker loop and wait for in-flight tasks up to `timeoutMs` (default 10000ms).
+   * If active jobs exceed the grace period, aborts their AbortControllers cleanly.
+   */
+  async stop(options = {}) {
+    const timeoutMs = this._validateShutdownOptions(options);
+
+    const startTime = Date.now();
     this.isRunning = false;
     this._promoteRetriesFn = null;
     this._nextDelayedWakeAt = null;
     this._pendingEarlyWakeAt = null;
     this._wakeResumeWaiters();
+
+    if (this._stopSignalResolve) {
+      this._stopSignalResolve();
+      this._stopSignalResolve = null;
+    }
 
     if (this.retryScheduler) {
       clearTimeout(this.retryScheduler);
@@ -1356,13 +2674,86 @@ class ResilientQueue extends EventEmitter {
       await stalledTask;
     }
 
+    const getRemainingMs = () => {
+      if (timeoutMs === null || timeoutMs === Infinity) return Infinity;
+      return Math.max(0, timeoutMs - (Date.now() - startTime));
+    };
+
     if (this.fetcherPromise) {
-      await this.fetcherPromise;
-      this.fetcherPromise = null;
+      const rem = getRemainingMs();
+      if (Number.isFinite(rem)) {
+        let fetchTimer = null;
+        await Promise.race([
+          this.fetcherPromise,
+          new Promise((resolve) => {
+            fetchTimer = setTimeout(resolve, Math.max(rem, 50));
+            if (fetchTimer.unref) fetchTimer.unref();
+          })
+        ]);
+        if (fetchTimer) clearTimeout(fetchTimer);
+      } else {
+        await this.fetcherPromise;
+      }
+      if (!this.activeJobs || this.activeJobs.size === 0) {
+        this.fetcherPromise = null;
+      }
     }
 
     if (this.activeJobs && this.activeJobs.size > 0) {
-      await Promise.all(Array.from(this.activeJobs));
+      const rem = getRemainingMs();
+      const allActive = Promise.all(Array.from(this.activeJobs));
+
+      if (!Number.isFinite(rem)) {
+        await allActive;
+      } else {
+        let shutdownTimer = null;
+        let timedOut = false;
+        await Promise.race([
+          allActive,
+          new Promise((resolve) => {
+            shutdownTimer = setTimeout(() => {
+              timedOut = true;
+              resolve();
+            }, rem);
+            if (shutdownTimer.unref) shutdownTimer.unref();
+          })
+        ]);
+        if (shutdownTimer) {
+          clearTimeout(shutdownTimer);
+          shutdownTimer = null;
+        }
+
+        if (timedOut && this.activeJobs.size > 0) {
+          const abortErr = new Error(
+            `Queue shutdown timeout exceeded (${timeoutMs}ms)`
+          );
+          if (this._activeAbortControllers) {
+            for (const controller of this._activeAbortControllers) {
+              if (!controller.signal.aborted) {
+                controller.abort(abortErr);
+              }
+            }
+          }
+
+          if (this.stalledJobManager) {
+            this.stalledJobManager.stopAllHeartbeats();
+          }
+
+          // Brief grace window for cooperative abort cleanup before returning
+          const postAbortGraceMs = Math.min(250, this.timeoutGracePeriod || 250);
+          if (postAbortGraceMs > 0 && this.activeJobs.size > 0) {
+            let graceTimer = null;
+            await Promise.race([
+              Promise.all(Array.from(this.activeJobs)).catch(() => {}),
+              new Promise((resolve) => {
+                graceTimer = setTimeout(resolve, postAbortGraceMs);
+                if (graceTimer.unref) graceTimer.unref();
+              })
+            ]);
+            if (graceTimer) clearTimeout(graceTimer);
+          }
+        }
+      }
     }
 
     await this._stopControlSubscriber();
@@ -1373,26 +2764,41 @@ class ResilientQueue extends EventEmitter {
   }
 
   /**
-   * Stop worker and close Redis connections safely.
+   * Stop worker and close Redis connections safely within optional bounded shutdown timeout.
    */
-  async close() {
+  async close(options = {}) {
+    this._validateShutdownOptions(options);
     if (this.isClosed) {
       return;
     }
     this.isClosed = true;
 
-    await this.stop();
+    await this.stop(options);
     this._cleanupPauseState();
 
     try {
+      await this.redisClientWrapper.disconnect();
       if (this.workers && this.workers.length > 0) {
-        await Promise.all(this.workers);
+        let workerTimer = null;
+        await Promise.race([
+          Promise.all(this.workers).catch(() => {}),
+          new Promise((resolve) => {
+            workerTimer = setTimeout(resolve, 250);
+            if (workerTimer.unref) workerTimer.unref();
+          })
+        ]);
+        if (workerTimer) clearTimeout(workerTimer);
       }
     } finally {
       if (this.customJobBackoffFns) {
         this.customJobBackoffFns.clear();
       }
-      await this.redisClientWrapper.disconnect();
+      if (this._activeAbortControllers) {
+        this._activeAbortControllers.clear();
+      }
+      if (this._activeJobEntries) {
+        this._activeJobEntries.clear();
+      }
     }
   }
 
@@ -1411,10 +2817,89 @@ class ResilientQueue extends EventEmitter {
       onUpdateProgress: (job, progress) => {
         this._safeEmit("progress", job, progress);
       },
+      onLog: (job, msg) => {
+        this._safeEmit("log", job, msg);
+      },
       onError: (err) => {
         this._safeEmit("error", err);
       }
     });
+  }
+
+  /**
+   * Retrieves bounded log entries for a job.
+   */
+  async getJobLogs(id, options = {}) {
+    if (this.isClosed) {
+      throw new Error("Queue is closed");
+    }
+    return await this.jobStateManager.getJobLogs(id, options);
+  }
+
+  /**
+   * Retrieves completed child results map for a parent flow job.
+   */
+  async getChildrenValues(id) {
+    if (this.isClosed) {
+      throw new Error("Queue is closed");
+    }
+    return await this.jobStateManager.getChildrenValues(id);
+  }
+
+  /**
+   * Cancels a waiting, delayed, waiting-children, or active job.
+   * Waiting/delayed/waiting-children jobs are removed atomically.
+   * Active jobs are flagged in Redis so the next heartbeat (or Pub/Sub) aborts job.signal.
+   */
+  async cancelJob(id, reason = "Job was cancelled") {
+    if (this.isClosed) {
+      throw new Error("Queue is closed");
+    }
+    const res = await this.stalledJobManager.cancelJob(id, reason);
+    if (!res.cancelled) {
+      return false;
+    }
+
+    if (res.isActive) {
+      await this._publishControl(`cancel:${id}`);
+    } else {
+      this.customJobBackoffFns.delete(String(id));
+      this._safeEmit("cancelled", { id: String(id), state: "cancelled", cancellationReason: reason });
+    }
+    return true;
+  }
+
+  /**
+   * Returns all registered repeatable/cron job schedules.
+   */
+  async getRepeatableJobs() {
+    if (this.isClosed) {
+      throw new Error("Queue is closed");
+    }
+    const raw = await this.producer.hgetall(this.repeatsKey);
+    const list = [];
+    if (raw && typeof raw === "object") {
+      for (const val of Object.values(raw)) {
+        try {
+          list.push(JSON.parse(val));
+        } catch {}
+      }
+    }
+    return list;
+  }
+
+  /**
+   * Unregisters a repeatable/cron job schedule by repeatKey.
+   */
+  async removeRepeatable(repeatKey) {
+    if (this.isClosed) {
+      throw new Error("Queue is closed");
+    }
+    if (!repeatKey || typeof repeatKey !== "string") {
+      return false;
+    }
+    const removed = await this.producer.hdel(this.repeatsKey, repeatKey);
+    return Number(removed) > 0;
   }
 
   /**
@@ -1563,6 +3048,8 @@ class ResilientQueue extends EventEmitter {
     pipeline.llen(this.activeQueueKey);
     pipeline.zcard(this.delayedQueueKey);
     pipeline.llen(this.dlqKey);
+    pipeline.zcard(this.priorityQueueKey);
+    pipeline.get(this.groupsWaitingKey);
 
     const results = await pipeline.exec();
 
@@ -1577,8 +3064,12 @@ class ResilientQueue extends EventEmitter {
       }
     }
 
+    const mainWaiting = Number(results[0][1]) || 0;
+    const priorityWaiting = Number(results[4] && results[4][1]) || 0;
+    const groupWaiting = Math.max(0, Number(results[5] && results[5][1]) || 0);
+
     return {
-      waiting: Number(results[0][1]) || 0,
+      waiting: mainWaiting + priorityWaiting + groupWaiting,
       active: Number(results[1][1]) || 0,
       delayed: Number(results[2][1]) || 0,
       dlq: Number(results[3][1]) || 0
