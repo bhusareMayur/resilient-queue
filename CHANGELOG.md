@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.0] - 2026-12-07
+
+### Added
+- **Priority Queues & Fair Multi-Tenant Scheduling**: Added numeric (`0–9999`) and named tier (`"critical"`, `"high"`, `"normal"`, `"medium"`, `"low"`) priority scheduling (`<keyPrefix>:priority` + `<keyPrefix>:seq` FIFO tie-breaking) and per-tenant round-robin fair queuing (`{ group: "tenant-A" }`) across `<keyPrefix>:groups` and `<keyPrefix>:group:<id>` in Lua (`rqDequeueBatch`).
+- **Distributed Rate Limiting (Sliding Window in Lua)**: Added queue-wide and keyed (`groupKey(job)`) sliding-window rate limiting (`rateLimiter: { max, duration, groupKey }`) enforced atomically in Lua (`rqDequeueBatch` and `rqCheckAndDeferRateLimit`), deferring rate-limited jobs without incrementing `attempt` or burning retries, plus `"rateLimited"` lifecycle events.
+- **Job Dependencies & Lightweight Flows (Parent–Child DAGs)**: Added `dependsOn: [jobId1, ...]` on `enqueue()` and recursive `enqueueFlow({ data, children })` backed by `<keyPrefix>:deps:<parentId>`, `<keyPrefix>:dependents:<childId>`, `<keyPrefix>:waiting_children`, atomic Lua parent transition (`rqCompleteDependency`), and `job.getChildrenValues()` / `queue.getChildrenValues(id)`.
+- **Repeatable & Cron Jobs with Deterministic Deduplication**: Added zero-dependency 5-field cron parser (`src/utils/CronParser.js`) and `{ repeat: { every | cron, key?, limit?, startDate?, endDate?, immediately?, tz? } }` using deterministic `idempotencyKey = repeat:<key>:<nextEpoch>`, plus `queue.getRepeatableJobs()` and `queue.removeRepeatable(repeatKey)`.
+- **Debouncing & Coalescing (Smart Deduplication Modes)**: Extended `idempotencyKey` with `deduplication: { key, mode: "drop" | "debounce" | "replace", delay, ttlSeconds, unlockOnComplete }` and top-level `unlockOnComplete` via atomic Lua scripts (`rqDebounceEnqueue`, `rqReplaceEnqueue`, `rqReleaseIdempotency`).
+- **Per-Job Streaming Logs & Job Cancellation**: Added `job.log(msg)` (`rqAddJobLog`: `RPUSH` + `LTRIM -maxLogEntries -1` on `<keyPrefix>:job:<id>:logs`), `queue.getJobLogs(id, options)`, `"log"` / `"cancelled"` events, `JobCancelledError`, and `queue.cancelJob(id, reason)` for atomic waiting/delayed/waiting-children removal and heartbeat/Pub/Sub active job `AbortSignal` cancellation.
+- **Batch Worker Processing (`processBatch`)**: Added `queue.processBatch(handler, { batchSize, maxWaitMs, concurrency, ... })` for bulk processing using atomic Lua batch dequeue.
+- **Bounded Graceful Shutdown (`stop({ timeoutMs })` & `close({ timeoutMs })`)**: Added `{ timeoutMs = 10000 }` grace period to `stop()` and `close()` that aborts remaining active job `AbortController`s after timeout so Kubernetes `SIGTERM` drains cleanly.
+
+---
+
 ## [2.3.0] - 2026-12-07
 
 ### Added
