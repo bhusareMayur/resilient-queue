@@ -89,13 +89,28 @@ const UPDATE_PROGRESS_SPEC = {
   `
 };
 
+const ADD_JOB_LOG_SPEC = {
+  numberOfKeys: 1,
+  lua: `
+    local maxEntries = tonumber(ARGV[2]) or 100
+    if maxEntries < 1 then
+      maxEntries = 100
+    end
+    redis.call('RPUSH', KEYS[1], ARGV[1])
+    redis.call('LTRIM', KEYS[1], -maxEntries, -1)
+    return redis.call('LLEN', KEYS[1])
+  `
+};
+
 // Records job in retention ZSET and returns candidate IDs eligible for pruning.
 // Actual pruning runs via PRUNE_JOBS_SPEC with every candidate jobKey declared in KEYS.
 const APPLY_RETENTION_SPEC = {
-  numberOfKeys: 2,
+  numberOfKeys: 4,
   lua: `
     local zsetKey = KEYS[1]
     local jobKey = KEYS[2]
+    local logsKey = KEYS[3]
+    local childrenResultsKey = KEYS[4]
     local jobId = ARGV[1]
     local now = tonumber(ARGV[2])
     local removeImmediately = ARGV[3] == '1'
@@ -103,7 +118,7 @@ const APPLY_RETENTION_SPEC = {
     local maxCount = tonumber(ARGV[5]) or -1
 
     if removeImmediately then
-      redis.call('DEL', jobKey)
+      redis.call('DEL', jobKey, logsKey, childrenResultsKey)
       redis.call('ZREM', zsetKey, jobId)
       return {}
     end
@@ -117,6 +132,8 @@ const APPLY_RETENTION_SPEC = {
       local ttlSec = math.ceil(maxAgeMs / 1000)
       if ttlSec > 0 then
         redis.call('EXPIRE', jobKey, ttlSec)
+        redis.call('EXPIRE', logsKey, ttlSec)
+        redis.call('EXPIRE', childrenResultsKey, ttlSec)
       end
       local cutoff = now - maxAgeMs
       local expired = redis.call('ZRANGEBYSCORE', zsetKey, '-inf', cutoff)
@@ -152,10 +169,13 @@ const PRUNE_JOBS_SPEC = {
     local pruned = 0
     for i = 1, #ARGV do
       local id = ARGV[i]
-      local oldJobKey = KEYS[1 + i]
+      local baseIdx = 1 + ((i - 1) * 3)
+      local oldJobKey = KEYS[baseIdx + 1]
+      local oldLogsKey = KEYS[baseIdx + 2]
+      local oldChildrenResultsKey = KEYS[baseIdx + 3]
       local st = redis.call('HGET', oldJobKey, 'state')
-      if not st or st == 'completed' or st == 'failed' then
-        redis.call('DEL', oldJobKey)
+      if not st or st == 'completed' or st == 'failed' or st == 'cancelled' then
+        redis.call('DEL', oldJobKey, oldLogsKey, oldChildrenResultsKey)
         pruned = pruned + 1
       end
       redis.call('ZREM', zsetKey, id)
@@ -166,6 +186,7 @@ const PRUNE_JOBS_SPEC = {
 
 const LUA_COMMANDS = {
   rqUpdateProgress: UPDATE_PROGRESS_SPEC,
+  rqAddJobLog: ADD_JOB_LOG_SPEC,
   rqApplyRetention: APPLY_RETENTION_SPEC,
   rqPruneJobs: PRUNE_JOBS_SPEC
 };
@@ -188,12 +209,26 @@ class JobStateManager {
 
     this.defaultRemoveOnComplete = normalizeRetentionPolicy(options.removeOnComplete);
     this.defaultRemoveOnFail = normalizeRetentionPolicy(options.removeOnFail);
+    this.maxLogEntries =
+      typeof options.maxLogEntries === "number" &&
+      Number.isInteger(options.maxLogEntries) &&
+      options.maxLogEntries > 0
+        ? options.maxLogEntries
+        : 100;
 
     registerCommands(this.redis, LUA_COMMANDS);
   }
 
   jobKey(jobId) {
     return `${this.keyPrefix}:job:${jobId}`;
+  }
+
+  jobLogsKey(jobId) {
+    return `${this.keyPrefix}:job:${jobId}:logs`;
+  }
+
+  jobChildrenResultsKey(jobId) {
+    return `${this.keyPrefix}:job:${jobId}:children_results`;
   }
 
   resolveRetentionPolicy(state, itemPolicy) {
@@ -232,7 +267,15 @@ class JobStateManager {
       maxDelay: job.maxDelay,
       strategy: job.strategy,
       jitter: job.jitter,
-      backoff: sanitizeSerializableBackoff(job.backoff)
+      backoff: sanitizeSerializableBackoff(job.backoff),
+      priority: job.priority,
+      group: job.group,
+      dependsOn: Array.isArray(job.dependsOn) && job.dependsOn.length > 0 ? job.dependsOn : undefined,
+      parentId: job.parentId,
+      unlockOnComplete: job.unlockOnComplete ? "1" : undefined,
+      failParentOnFailure: job.failParentOnFailure ? "1" : undefined,
+      repeatKey: job.repeatKey,
+      repeatEpoch: job.repeatEpoch
     };
 
     const removeOnComplete =
@@ -346,6 +389,45 @@ class JobStateManager {
     if (raw.removeOnFail) {
       job.removeOnFail = safeParse(raw.removeOnFail);
     }
+    if (raw.priority !== undefined && raw.priority !== "") {
+      job.priority = Number(raw.priority);
+    }
+    if (raw.group) {
+      job.group = raw.group;
+    }
+    if (raw.dependsOn) {
+      const parsedDeps = safeParse(raw.dependsOn);
+      if (Array.isArray(parsedDeps)) {
+        job.dependsOn = parsedDeps;
+      }
+    }
+    if (raw.parentId) {
+      job.parentId = raw.parentId;
+    }
+    if (raw.unlockOnComplete === "1" || raw.unlockOnComplete === "true") {
+      job.unlockOnComplete = true;
+    }
+    if (raw.failParentOnFailure === "1" || raw.failParentOnFailure === "true") {
+      job.failParentOnFailure = true;
+    }
+    if (raw.repeatKey) {
+      job.repeatKey = raw.repeatKey;
+    }
+    if (raw.repeatEpoch !== undefined && raw.repeatEpoch !== "") {
+      job.repeatEpoch = Number(raw.repeatEpoch);
+    }
+    if (raw.cancelledAt) {
+      job.cancelledAt = Number(raw.cancelledAt);
+    }
+    if (raw.cancellationReason) {
+      job.cancellationReason = raw.cancellationReason;
+    }
+    if (raw.cancelRequested === "1" || raw.state === "cancelled") {
+      job.isCancelled = true;
+    }
+    if (Array.isArray(context.logs)) {
+      job.logs = context.logs;
+    }
 
     job.updateProgress = async (progress) => {
       try {
@@ -360,6 +442,33 @@ class JobStateManager {
         }
         throw err;
       }
+    };
+
+    job.log = async (message) => {
+      try {
+        const msgStr =
+          typeof message === "string" ? message : safeStringify(message) || String(message);
+        await this.addJobLog(job.id, msgStr);
+        if (!Array.isArray(job.logs)) {
+          job.logs = [];
+        }
+        job.logs.push(msgStr);
+        if (job.logs.length > this.maxLogEntries) {
+          job.logs = job.logs.slice(-this.maxLogEntries);
+        }
+        if (typeof context.onLog === "function") {
+          context.onLog(job, msgStr);
+        }
+      } catch (err) {
+        if (typeof context.onError === "function") {
+          context.onError(err);
+        }
+        throw err;
+      }
+    };
+
+    job.getChildrenValues = async () => {
+      return await this.getChildrenValues(job.id);
     };
 
     return job;
@@ -483,6 +592,71 @@ class JobStateManager {
   }
 
   /**
+   * Transitions job state to 'cancelled' and records cancelledAt timestamp.
+   */
+  async transitionToCancelled(jobId, reason) {
+    if (!jobId) return;
+    const jobKey = this.jobKey(jobId);
+    const now = Date.now();
+    const fields = {
+      state: "cancelled",
+      cancelledAt: String(now)
+    };
+    if (reason !== undefined && reason !== null && String(reason).length > 0) {
+      fields.cancellationReason = String(reason);
+    }
+    await this.redis.hset(jobKey, fields);
+  }
+
+  /**
+   * Appends a log entry to the bounded job logs Redis list (RPUSH + LTRIM).
+   */
+  async addJobLog(jobId, message, maxEntries = this.maxLogEntries) {
+    if (!jobId || (typeof jobId !== "string" && typeof jobId !== "number")) {
+      throw new Error("jobId is required for addJobLog");
+    }
+    const msgStr =
+      typeof message === "string" ? message : safeStringify(message) || String(message);
+    const logsKey = this.jobLogsKey(String(jobId));
+    return await execLua(
+      this.redis,
+      "rqAddJobLog",
+      ADD_JOB_LOG_SPEC,
+      [logsKey],
+      [msgStr, String(maxEntries)]
+    );
+  }
+
+  /**
+   * Retrieves bounded log entries for a job from Redis.
+   */
+  async getJobLogs(jobId, options = {}) {
+    if (!jobId || (typeof jobId !== "string" && typeof jobId !== "number")) {
+      return [];
+    }
+    const { start = 0, end = -1 } = options || {};
+    const logs = await this.redis.lrange(this.jobLogsKey(String(jobId)), start, end);
+    return Array.isArray(logs) ? logs : [];
+  }
+
+  /**
+   * Retrieves completed child results map for a parent flow job.
+   */
+  async getChildrenValues(jobId) {
+    if (!jobId || (typeof jobId !== "string" && typeof jobId !== "number")) {
+      return {};
+    }
+    const raw = await this.redis.hgetall(this.jobChildrenResultsKey(String(jobId)));
+    const values = {};
+    if (raw && typeof raw === "object") {
+      for (const [childId, serialized] of Object.entries(raw)) {
+        values[childId] = safeParse(serialized);
+      }
+    }
+    return values;
+  }
+
+  /**
    * Updates progress (0–100) for a job in Redis.
    */
   async updateProgress(jobId, progress) {
@@ -544,6 +718,8 @@ class JobStateManager {
     const isCompleted = state === "completed";
     const zsetKey = isCompleted ? this.completedKey : this.failedKey;
     const jobKey = this.jobKey(jobId);
+    const logsKey = this.jobLogsKey(jobId);
+    const childrenResultsKey = this.jobChildrenResultsKey(jobId);
 
     const removeImmediately = effectivePolicy.count === 0 ? "1" : "0";
     const maxAgeMs = effectivePolicy.age && effectivePolicy.age > 0 ? effectivePolicy.age * 1000 : 0;
@@ -553,27 +729,34 @@ class JobStateManager {
       this.redis,
       "rqApplyRetention",
       APPLY_RETENTION_SPEC,
-      [zsetKey, jobKey],
+      [zsetKey, jobKey, logsKey, childrenResultsKey],
       [jobId, now, removeImmediately, maxAgeMs, maxCount]
     );
 
     if (Array.isArray(candidates) && candidates.length > 0) {
       for (let i = 0; i < candidates.length; i += PRUNE_BATCH_SIZE) {
         const chunk = candidates.slice(i, i + PRUNE_BATCH_SIZE);
-        const keys = [zsetKey, ...chunk.map((id) => this.jobKey(id))];
+        const keys = [
+          zsetKey,
+          ...chunk.flatMap((id) => [
+            this.jobKey(id),
+            this.jobLogsKey(id),
+            this.jobChildrenResultsKey(id)
+          ])
+        ];
         await execLua(this.redis, "rqPruneJobs", PRUNE_JOBS_SPEC, keys, chunk);
       }
     }
   }
 
   /**
-   * Removes job hash and removes job ID from completed/failed sorted sets.
+   * Removes job hash, logs, children results, and removes job ID from completed/failed sorted sets.
    */
   async cleanupJob(jobId, state) {
     if (!jobId) return;
     const jobKey = this.jobKey(jobId);
     const pipeline = this.redis.pipeline();
-    pipeline.del(jobKey);
+    pipeline.del(jobKey, this.jobLogsKey(jobId), this.jobChildrenResultsKey(jobId));
     if (state === "completed" || !state) {
       pipeline.zrem(this.completedKey, jobId);
     }
@@ -593,7 +776,21 @@ class JobStateManager {
     }
     const idStr = String(jobId);
     const jobKey = this.jobKey(idStr);
-    const raw = await this.redis.hgetall(jobKey);
+    const logsKey = this.jobLogsKey(idStr);
+
+    const pipeline = this.redis.pipeline();
+    pipeline.hgetall(jobKey);
+    pipeline.lrange(logsKey, 0, -1);
+    const results = await pipeline.exec();
+    if (!results) {
+      return null;
+    }
+
+    const [hashErr, raw] = results[0] || [];
+    const [logsErr, rawLogs] = results[1] || [];
+    if (hashErr) {
+      throw hashErr;
+    }
 
     if (!raw || Object.keys(raw).length === 0 || !raw.id) {
       return null;
@@ -621,7 +818,8 @@ class JobStateManager {
       }
     }
 
-    return this.deserializeJobHash(raw, context);
+    const logs = !logsErr && Array.isArray(rawLogs) ? rawLogs : [];
+    return this.deserializeJobHash(raw, { ...context, logs });
   }
 }
 

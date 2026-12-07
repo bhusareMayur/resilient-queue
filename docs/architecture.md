@@ -228,3 +228,24 @@ DLQ entries preserve the entire original payload, appended with diagnostic prope
 - `failureReason`: Description of the error or stall threshold exceeded.
 - `lastError`: Error message from previous attempts.
 - `attempt`: Final attempt count.
+
+---
+
+## Priority Queues, Fair Scheduling & Rate Limiting
+
+### Priority & Fair Round-Robin Dequeue (`rqDequeueBatch`)
+- Prioritized jobs are stored in `<keyPrefix>:priority` (Sorted Set) using score `(10000 - priority) * 1e10 + (seq % 1e10)` for strict FIFO tie-breaking within each priority level.
+- Tenant-isolated jobs (`{ group: "tenant-A" }`) are stored in `<keyPrefix>:group:<id>` and coordinated via `<keyPrefix>:groups` + `<keyPrefix>:groups_set`. On each dequeue, Lua pops the head group, pops 1 job from that group, and rotates the group back to the tail if items remain — preventing noisy tenants from starving others.
+- Standard un-prioritized, un-grouped jobs remain in `<keyPrefix>:main`.
+- When all queues are empty, the consumer connection waits on `<keyPrefix>:notify` via `BLPOP`, waking immediately on new enqueues or promotions.
+
+### Distributed Sliding-Window Rate Limiting
+- **Queue-wide (`!groupKey`)**: Checked atomically inside `rqDequeueBatch` via a sliding-window ZSET (`<keyPrefix>:ratelimit:__queue__`). When limited, Lua returns the exact wait TTL without popping jobs or burning retry attempts.
+- **Keyed (`groupKey(job)`)**: Checked atomically via `rqCheckAndDeferRateLimit`. When limited, the job is moved back to `<keyPrefix>:delayed` at `now + waitMs` without incrementing `attempt`.
+
+### Parent–Child DAGs (`waiting-children`)
+- Parent jobs with `dependsOn` or `enqueueFlow()` remain in `<keyPrefix>:waiting_children` while `<keyPrefix>:deps:<parentId>` has `SCARD > 0`.
+- When a child completes, `rqCompleteDependency` atomically removes the child ID, stores its serialized result in `<keyPrefix>:job:<parentId>:children_results`, and transitions the parent into the active scheduling queues as soon as `SCARD` reaches `0`.
+
+### Bounded Graceful Shutdown
+- `stop({ timeoutMs = 10000 })` and `close({ timeoutMs = 10000 })` break out of idle concurrency/pause waits immediately and allow in-flight active jobs up to `timeoutMs` to finish before triggering `abortController.abort()` on remaining active jobs.

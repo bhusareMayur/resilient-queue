@@ -4,7 +4,7 @@
 [![status](https://img.shields.io/badge/status-actively%20maintained-brightgreen?style=flat-square)](https://github.com/resilient-queue/resilient-queue)
 [![production ready](https://img.shields.io/badge/production-ready-blue?style=flat-square)](https://github.com/resilient-queue/resilient-queue)
 [![license](https://img.shields.io/npm/l/@mayurbhusare/resilient-queue?style=flat-square&color=blue)](./LICENSE)
-[![tests](https://img.shields.io/badge/tests-211%20passed-brightgreen?style=flat-square)](https://github.com/resilient-queue/resilient-queue)
+[![tests](https://img.shields.io/badge/tests-243%20passed-brightgreen?style=flat-square)](https://github.com/resilient-queue/resilient-queue)
 
 A lightweight, production-grade, Redis-backed job queue for Node.js.
 
@@ -30,7 +30,15 @@ Built for resilience, **`@mayurbhusare/resilient-queue`** provides crash-durable
 - **Atomic Enqueue-Time Idempotency**: Deduplicates incoming jobs at enqueue time via an atomic Lua script with optional TTL expiration (`ttlSeconds`), returning the existing job ID without creating duplicate queue entries.
 - **Controlled In-Memory Concurrency**: Single-consumer worker pool (`concurrency: N`) using `Promise.race` backpressure, avoiding Redis connection bottlenecks and socket exhaustion.
 - **Flexible Redis Topologies**: Connect via Redis URL, standard `ioredis` options (including TLS and Sentinel), Redis Cluster, or existing client instances with connection ownership tracking.
-- **Graceful Shutdown**: Drains active in-flight tasks and disconnects queue-owned connections cleanly on `SIGTERM` or `SIGINT`.
+- **Priority Queues & Fair Multi-Tenant Scheduling**: Prioritize jobs numerically (`0–9999`) or via named tiers (`"critical"`, `"high"`, `"normal"`, `"medium"`, `"low"`) with FIFO tie-breaking, and isolate tenants with `{ group: "tenant-A" }` round-robin fair queuing in Lua so noisy tenants never starve others.
+- **Distributed Rate Limiting**: Enforce queue-wide or per-key (`groupKey(job)`) sliding-window rate limits atomically in Lua (`rateLimiter: { max, duration, groupKey }`). Rate-limited jobs are deferred without burning retry attempts.
+- **Job Dependencies & Flows (Parent–Child DAGs)**: Compose fan-out/fan-in pipelines with `dependsOn: [id1, id2]` or `enqueueFlow({ data, children })` backed by atomic `rq:deps:<parentId>` sets and `job.getChildrenValues()`.
+- **Repeatable & Cron Jobs**: Schedule recurring interval (`{ repeat: { every } }`) or 5-field cron (`{ repeat: { cron } }`) jobs with deterministic `repeat:<key>:<nextEpoch>` idempotency keys across distributed workers.
+- **Smart Deduplication (Debouncing & Coalescing)**: Extend `idempotencyKey` with `deduplication: { key, mode: "drop" | "debounce" | "replace", delay, unlockOnComplete }` to coalesce bursty webhooks/re-indexing or unlock immediately on completion.
+- **Per-Job Streaming Logs & Cancellation**: Append bounded logs (`RPUSH` + `LTRIM`) via `job.log(msg)` readable via `getJob(id)` / `getJobLogs(id)`, and cancel waiting, delayed, or active jobs via `queue.cancelJob(id)`.
+- **Batch Worker Processing (`processBatch`)**: Process batches of up to `batchSize` jobs with `maxWaitMs` flushing for bulk DB inserts or batch LLM/API calls.
+- **Bounded Graceful Shutdown**: Pass `{ timeoutMs }` to `stop()` and `close()` (default `10000` ms) to abort remaining active `job.signal` controllers after the grace period instead of hanging indefinitely.
+- **Graceful Shutdown**: Drains active in-flight tasks within a bounded timeout and disconnects queue-owned connections cleanly on `SIGTERM` or `SIGINT`.
 - **TypeScript Support**: Full TypeScript typings included via `index.d.ts`.
 
 ---
@@ -485,6 +493,17 @@ All keys are namespaced by the configured `keyPrefix` (default: `"rq"`):
 | `<keyPrefix>:job:<id>` | `Hash` | Persistent single-source-of-truth job record, payload, timestamps, progress, return values, and failure diagnostics. |
 | `<keyPrefix>:completed` | `Sorted Set` | Index of completed job IDs ordered by completion timestamp for count-based retention pruning. |
 | `<keyPrefix>:failed` | `Sorted Set` | Index of failed job IDs ordered by failure timestamp for count-based retention pruning. |
+| `<keyPrefix>:priority` | `Sorted Set` | Prioritized job IDs ordered by priority tier and FIFO sequence. |
+| `<keyPrefix>:groups` / `:groups_set` | `List` / `Set` | Active tenant group IDs rotated round-robin for fair multi-tenant scheduling. |
+| `<keyPrefix>:group:<id>` | `Sorted Set` | Per-tenant fair queue storing job IDs for group `<id>`. |
+| `<keyPrefix>:notify` | `List` | Lightweight 1-element wakeup list for blocking consumer reads. |
+| `<keyPrefix>:ratelimit:<key>` | `Sorted Set` | Sliding-window timestamps for queue-wide or keyed distributed rate limiting. |
+| `<keyPrefix>:waiting_children` | `Set` | Parent flow jobs awaiting dependency completion. |
+| `<keyPrefix>:deps:<parentId>` | `Set` | Pending child job IDs blocking `<parentId>`. |
+| `<keyPrefix>:dependents:<childId>` | `Set` | Parent job IDs waiting on `<childId>`. |
+| `<keyPrefix>:repeats` | `Hash` | Registered repeatable/cron schedule metadata keyed by `repeatKey`. |
+| `<keyPrefix>:job:<id>:logs` | `List` | Bounded per-job streaming log list (`RPUSH` + `LTRIM`). |
+| `<keyPrefix>:job:<id>:children_results` | `Hash` | Serialized child return values keyed by child job ID for flow parents. |
 
 ---
 

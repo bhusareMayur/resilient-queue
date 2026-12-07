@@ -56,6 +56,8 @@ const queue = new ResilientQueue(options);
 | `jobTimeout` | `number` | `null` | Default execution timeout in milliseconds for jobs processed by this queue. |
 | `timeoutGracePeriod` | `number` | `min(5000, lockDuration)` | Grace period in milliseconds to wait for cooperative cleanup after `jobTimeout` triggers before releasing the concurrency slot. |
 | `maxDelayedPollInterval` | `number` | `5000` | Maximum sleep duration in milliseconds for the adaptive delayed scheduler (wakes early via Pub/Sub on earlier delayed jobs). |
+| `rateLimiter` | `object` | `null` | Distributed sliding-window rate limiter `{ max, duration, groupKey? }`. |
+| `maxLogEntries` | `number` | `100` | Maximum bounded log lines stored per job via `job.log()`. |
 
 ---
 
@@ -304,19 +306,29 @@ await queue.enqueue(data, {
 | :--- | :--- | :--- | :--- |
 | `idempotencyKey` | `string \| null` | `null` | Unique idempotency key. Duplicate enqueue calls return the existing job ID without creating a duplicate job. |
 | `ttlSeconds` | `number \| null` | `null` | Time-to-live in seconds for the idempotency key in Redis. Must be an integer if supplied. If omitted, `0`, or negative, the key persists indefinitely. |
+| `priority` | `number \| PriorityTier` | `5` (`"normal"`) | Priority (`0–9999`, higher runs first) or named tier (`"critical"`, `"high"`, `"normal"`, `"medium"`, `"low"`). |
+| `group` | `string` | `null` | Tenant/group ID for fair round-robin multi-tenant scheduling. |
+| `dependsOn` | `string[]` | `null` | Job IDs that must complete before this job is released to run. |
+| `deduplication` | `DeduplicationOptions` | `null` | Smart deduplication `{ key, mode: "drop" \| "debounce" \| "replace", delay, ttlSeconds, unlockOnComplete }`. |
+| `unlockOnComplete` | `boolean` | `false` | Release `idempotencyKey` immediately upon job completion rather than waiting for `ttlSeconds`. |
+| `repeat` | `RepeatOptions` | `null` | Repeatable or 5-field cron schedule `{ every \| cron, key?, limit?, startDate?, endDate?, immediately?, tz? }`. |
 
 ---
 
 ## Worker Processing Options
 
-Options passed to `queue.process(handler, options)`:
+Options passed to `queue.process(handler, options)` and `queue.processBatch(handler, options)`:
 
 ```javascript
 queue.process(handler, {
-  concurrency: 5
+  concurrency: 5,
+  rateLimiter: { max: 100, duration: 1000, groupKey: (job) => job.data.apiKey }
 });
 ```
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `concurrency` | `number` | `1` | Maximum number of jobs this worker instance can process concurrently in-memory. Must be a positive integer. |
+| `concurrency` | `number` | `1` | Maximum number of jobs (or batches in `processBatch`) this worker instance can process concurrently in-memory. Must be a positive integer. |
+| `rateLimiter` | `RateLimiterOptions` | `null` | Worker-level distributed sliding-window rate limiter overriding queue defaults. |
+| `batchSize` | `number` | `10` | *(processBatch only)* Maximum jobs delivered per batch invocation. |
+| `maxWaitMs` | `number` | `250` | *(processBatch only)* Maximum milliseconds to wait to fill a partial batch before dispatching. |

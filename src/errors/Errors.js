@@ -34,8 +34,20 @@ class JobTimeoutError extends RetryableError {
   }
 }
 
+/**
+ * Error used to indicate a job was cancelled via queue.cancelJob().
+ */
+class JobCancelledError extends Error {
+  constructor(message = "Job was cancelled") {
+    super(message);
+    this.name = "JobCancelledError";
+    Error.captureStackTrace(this, this.constructor);
+  }
+}
+
 module.exports = {
   RetryableError,
   FatalError,
-  JobTimeoutError
+  JobTimeoutError,
+  JobCancelledError
 };
