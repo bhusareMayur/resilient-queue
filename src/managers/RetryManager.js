@@ -1,4 +1,110 @@
 const { RetryableError } = require("../errors/Errors");
+const { registerCommands, execLua } = require("../redis/LuaScripts");
+const JobStateManager = require("./JobStateManager");
+
+const PROMOTE_BATCH_SIZE = 100;
+
+const SCHEDULE_RETRY_SPEC = {
+  numberOfKeys: 2,
+  lua: `
+    local delayedKey = KEYS[1]
+    local jobKey = KEYS[2]
+    local jobId = ARGV[1]
+    local executeAt = tonumber(ARGV[2])
+    local attempt = ARGV[3]
+    local now = ARGV[4]
+    local errorMsg = ARGV[5]
+    local serializedData = ARGV[6]
+    local createdAt = ARGV[7]
+
+    redis.call('ZADD', delayedKey, executeAt, jobId)
+
+    if redis.call('EXISTS', jobKey) == 0 then
+      if serializedData and serializedData ~= '' then
+        redis.call('HSET', jobKey, 'id', jobId, 'data', serializedData, 'createdAt', createdAt)
+      else
+        redis.call('HSET', jobKey, 'id', jobId, 'createdAt', createdAt)
+      end
+    end
+
+    redis.call(
+      'HSET',
+      jobKey,
+      'state', 'delayed',
+      'attempt', attempt,
+      'retriedAt', now,
+      'failedAt', now,
+      'lastError', errorMsg,
+      'failureReason', errorMsg,
+      'executeAt', tostring(executeAt)
+    )
+    return 1
+  `
+};
+
+const PROMOTE_DUE_RETRIES_SPEC = {
+  numberOfKeys: 2,
+  lua: `
+    local destTypeTable = redis.call('TYPE', KEYS[2])
+    local destinationType = type(destTypeTable) == 'table' and destTypeTable.ok or destTypeTable
+    if destinationType ~= 'none' and destinationType ~= 'list' then
+      return redis.error_reply('Main queue key must be a Redis list')
+    end
+
+    local dueIds = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
+    local promotedIds = {}
+
+    for _, id in ipairs(dueIds) do
+      if redis.call('ZREM', KEYS[1], id) == 1 then
+        redis.call('RPUSH', KEYS[2], id)
+        table.insert(promotedIds, id)
+      end
+    end
+
+    local nextScore = false
+    if #dueIds >= tonumber(ARGV[2]) then
+      nextScore = ARGV[1]
+    else
+      local nextEntry = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+      if nextEntry and #nextEntry >= 2 then
+        nextScore = nextEntry[2]
+      end
+    end
+
+    return { promotedIds, nextScore }
+  `
+};
+
+const MARK_WAITING_BATCH_SPEC = {
+  lua: `
+    for i = 1, #KEYS do
+      if redis.call('HGET', KEYS[i], 'state') == 'delayed' then
+        redis.call('HSET', KEYS[i], 'state', 'waiting')
+      end
+    end
+    return #KEYS
+  `
+};
+
+const LUA_COMMANDS = {
+  rqScheduleRetry: SCHEDULE_RETRY_SPEC,
+  rqPromoteDueRetries: PROMOTE_DUE_RETRIES_SPEC,
+  rqMarkWaitingBatch: MARK_WAITING_BATCH_SPEC
+};
+
+function validateDelaysArray(delays) {
+  if (delays === undefined || delays === null) {
+    return;
+  }
+  if (!Array.isArray(delays) || delays.length === 0) {
+    throw new Error("delays must be a non-empty array of non-negative numbers");
+  }
+  for (const d of delays) {
+    if (typeof d !== "number" || !Number.isFinite(d) || d < 0) {
+      throw new Error("delays must be a non-empty array of non-negative numbers");
+    }
+  }
+}
 
 /**
  * Validates retry and backoff options.
@@ -9,7 +115,7 @@ function validateBackoffOptions(options = {}) {
     return;
   }
 
-  const { maxRetries, baseDelay, maxDelay, jitter, strategy, backoff, fn } = options;
+  const { maxRetries, baseDelay, maxDelay, jitter, strategy, backoff, fn, delays } = options;
 
   if (maxRetries !== undefined && maxRetries !== null) {
     if (typeof maxRetries !== "number" || !Number.isInteger(maxRetries) || maxRetries < 0) {
@@ -34,6 +140,8 @@ function validateBackoffOptions(options = {}) {
       throw new Error("jitter must be a boolean");
     }
   }
+
+  validateDelaysArray(delays);
 
   if (strategy !== undefined && strategy !== null) {
     if (!["exponential", "fixed", "custom"].includes(strategy)) {
@@ -87,6 +195,7 @@ function validateBackoffOptions(options = {}) {
           throw new Error("jitter must be a boolean");
         }
       }
+      validateDelaysArray(backoff.delays);
       if (backoff.strategy !== undefined && backoff.strategy !== null) {
         if (!["exponential", "fixed", "custom"].includes(backoff.strategy)) {
           throw new Error(`Invalid backoff strategy: "${backoff.strategy}". Must be "exponential", "fixed", or "custom"`);
@@ -125,13 +234,14 @@ function extractBackoffOptions(input) {
     if (input.jitter !== undefined) res.jitter = input.jitter;
     if (input.fn !== undefined) res.fn = input.fn;
     if (input.maxRetries !== undefined) res.maxRetries = input.maxRetries;
+    if (input.delays !== undefined) res.delays = input.delays;
     return res;
   }
   return {};
 }
 
 /**
- * Handles retry logic with configurable backoff strategies (exponential, fixed, custom).
+ * Handles retry logic with configurable backoff strategies (exponential, fixed, custom, and declarative delays).
  */
 class RetryManager {
   constructor(redisClient, dlqManager, options = {}) {
@@ -155,12 +265,16 @@ class RetryManager {
     this.maxDelay = options.maxDelay ?? extractedBackoff.maxDelay ?? 60000;
     this.strategy = options.strategy ?? extractedBackoff.strategy ?? "exponential";
     this.jitter = options.jitter ?? extractedBackoff.jitter ?? false;
+    this.delays = options.delays ?? extractedBackoff.delays ?? null;
     this.fn = options.fn ?? extractedBackoff.fn ?? null;
     this.backoff = options.backoff;
 
     this.keyPrefix = options.keyPrefix ?? "rq";
     this.onRetrying = options.onRetrying ?? null;
+    this.onDelayedScheduled = options.onDelayedScheduled ?? null;
     this.jobStateManager = options.jobStateManager ?? null;
+
+    registerCommands(this.redis, LUA_COMMANDS);
   }
 
   /**
@@ -177,6 +291,7 @@ class RetryManager {
       baseDelay: jobBackoff.baseDelay ?? job?.baseDelay,
       maxDelay: jobBackoff.maxDelay ?? job?.maxDelay,
       jitter: jobBackoff.jitter ?? job?.jitter,
+      delays: jobBackoff.delays ?? job?.delays,
       fn: jobBackoff.fn ?? job?._customBackoffFn ?? job?.fn,
       maxRetries: jobBackoff.maxRetries ?? job?.maxRetries
     };
@@ -186,6 +301,7 @@ class RetryManager {
       baseDelay: workerBackoff.baseDelay ?? workerOptions?.baseDelay,
       maxDelay: workerBackoff.maxDelay ?? workerOptions?.maxDelay,
       jitter: workerBackoff.jitter ?? workerOptions?.jitter,
+      delays: workerBackoff.delays ?? workerOptions?.delays,
       fn: workerBackoff.fn ?? workerOptions?.fn,
       maxRetries: workerBackoff.maxRetries ?? workerOptions?.maxRetries
     };
@@ -195,6 +311,7 @@ class RetryManager {
       baseDelay: queueBackoff.baseDelay ?? this.baseDelay ?? 500,
       maxDelay: queueBackoff.maxDelay ?? this.maxDelay ?? 60000,
       jitter: queueBackoff.jitter ?? this.jitter ?? false,
+      delays: queueBackoff.delays ?? this.delays ?? null,
       fn: queueBackoff.fn ?? this.fn ?? null,
       maxRetries: queueBackoff.maxRetries ?? this.maxRetries ?? 3
     };
@@ -203,6 +320,7 @@ class RetryManager {
     const baseDelay = jobOpts.baseDelay ?? workerOpts.baseDelay ?? queueOpts.baseDelay ?? 500;
     const maxDelay = jobOpts.maxDelay ?? workerOpts.maxDelay ?? queueOpts.maxDelay ?? 60000;
     const jitter = jobOpts.jitter ?? workerOpts.jitter ?? queueOpts.jitter ?? false;
+    const delays = jobOpts.delays ?? workerOpts.delays ?? queueOpts.delays ?? null;
     const fn = jobOpts.fn ?? workerOpts.fn ?? queueOpts.fn ?? null;
     const maxRetries = jobOpts.maxRetries ?? workerOpts.maxRetries ?? queueOpts.maxRetries ?? 3;
 
@@ -211,6 +329,7 @@ class RetryManager {
       baseDelay,
       maxDelay,
       jitter,
+      delays,
       fn,
       maxRetries
     };
@@ -218,24 +337,35 @@ class RetryManager {
 
   /**
    * Computes the retry delay in milliseconds based on attempt, error, job, and backoff configuration.
-   *
-   * @param {number} attempt Current retry attempt number (1 for first retry, etc.)
-   * @param {Error} error The error that caused the failure
-   * @param {object} job The job descriptor
-   * @param {object} [workerOptions] Optional worker-level options
-   * @returns {Promise<number>} Delay in milliseconds
    */
   async calculateDelay(attempt, error, job, workerOptions = {}) {
     const config = this.resolveBackoffConfig(job, workerOptions);
-    const { strategy, baseDelay, maxDelay, jitter, fn } = config;
+    const { strategy, baseDelay, maxDelay, jitter, delays, fn } = config;
 
     let delay;
 
-    if (strategy === "exponential") {
+    if (strategy === "custom") {
+      if (typeof fn !== "function") {
+        throw new Error("Custom backoff strategy requires a fn callback function");
+      }
+      delay = await fn(attempt, error, job);
+    } else if (Array.isArray(delays) && delays.length > 0) {
+      const idx = Math.min(Math.max(0, attempt - 1), delays.length - 1);
+      const capped = Math.min(maxDelay, delays[idx]);
+      if (jitter) {
+        if (strategy === "fixed") {
+          delay = Math.round(capped * (0.8 + Math.random() * 0.4));
+        } else {
+          const half = capped / 2;
+          delay = Math.round(half + Math.random() * half);
+        }
+      } else {
+        delay = capped;
+      }
+    } else if (strategy === "exponential") {
       const uncapped = baseDelay === 0 ? 0 : baseDelay * Math.pow(2, attempt);
       const capped = Math.min(maxDelay, uncapped);
       if (jitter) {
-        // Equal Jitter: sleep = capped / 2 + rand(0, capped / 2)
         const half = capped / 2;
         delay = Math.round(half + Math.random() * half);
       } else {
@@ -243,16 +373,10 @@ class RetryManager {
       }
     } else if (strategy === "fixed") {
       if (jitter) {
-        // Fixed jitter: baseDelay ± 20%
         delay = Math.round(baseDelay * (0.8 + Math.random() * 0.4));
       } else {
         delay = baseDelay;
       }
-    } else if (strategy === "custom") {
-      if (typeof fn !== "function") {
-        throw new Error("Custom backoff strategy requires a fn callback function");
-      }
-      delay = await fn(attempt, error, job);
     } else {
       throw new Error(`Invalid backoff strategy: "${strategy}". Must be "exponential", "fixed", or "custom"`);
     }
@@ -266,13 +390,8 @@ class RetryManager {
 
   /**
    * Handle job failure and decide whether to retry or send to DLQ.
-   *
-   * @param {object} job The failed job
-   * @param {Error} error The error that caused failure
-   * @param {object} [workerOptions] Worker-level options for configuration precedence
    */
   async handleFailure(job, error, workerOptions = {}) {
-    // If error is not retryable → send to DLQ immediately
     if (!(error instanceof RetryableError)) {
       await this.dlqManager.moveToDLQ(job, error);
       return;
@@ -281,7 +400,6 @@ class RetryManager {
     const nextAttempt = (job.attempt || 0) + 1;
     const config = this.resolveBackoffConfig(job, workerOptions);
 
-    // If max retries exceeded → send to DLQ
     if (nextAttempt > config.maxRetries) {
       await this.dlqManager.moveToDLQ(
         { ...job, attempt: nextAttempt },
@@ -290,13 +408,10 @@ class RetryManager {
       return;
     }
 
-    // Compute backoff delay
     let delay;
     try {
       delay = await this.calculateDelay(nextAttempt, error, job, workerOptions);
     } catch (delayError) {
-      // Failed to compute a valid delay (e.g. invalid custom callback or result).
-      // Safely move job to DLQ with the error and DO NOT silently schedule invalid delay.
       await this.dlqManager.moveToDLQ(
         { ...job, attempt: nextAttempt },
         delayError
@@ -304,31 +419,48 @@ class RetryManager {
       return;
     }
 
+    const now = Date.now();
     const retryJob = {
       ...job,
       attempt: nextAttempt,
       lastError: error.message,
-      retriedAt: Date.now()
+      retriedAt: now
     };
 
-    // Persist the retry in Redis until it is due.
     const delayedQueueKey = `${this.keyPrefix}:delayed`;
-    const executeAt = Date.now() + delay;
+    const executeAt = now + delay;
 
     try {
-      await this.redis.zadd(
-        delayedQueueKey,
-        executeAt,
-        JSON.stringify(retryJob)
-      );
       if (this.jobStateManager) {
-        await this.jobStateManager.transitionToDelayed(
-          retryJob.id,
-          nextAttempt,
-          error,
-          executeAt
+        const jobKey = this.jobStateManager.jobKey(retryJob.id);
+        const errorMsg = error?.message || (typeof error === "string" ? error : "Unknown error");
+        const serializedData =
+          retryJob.data !== undefined ? JobStateManager.safeStringify(retryJob.data) : "";
+        const createdAt = String(retryJob.createdAt || now);
+
+        await execLua(
+          this.redis,
+          "rqScheduleRetry",
+          SCHEDULE_RETRY_SPEC,
+          [delayedQueueKey, jobKey],
+          [
+            String(retryJob.id),
+            executeAt,
+            String(nextAttempt),
+            String(now),
+            errorMsg,
+            serializedData,
+            createdAt
+          ]
         );
+      } else {
+        await this.redis.zadd(delayedQueueKey, executeAt, String(retryJob.id));
       }
+
+      if (typeof this.onDelayedScheduled === "function") {
+        this.onDelayedScheduled(executeAt);
+      }
+
       if (typeof this.onRetrying === "function") {
         this.onRetrying(retryJob, error, nextAttempt, delay);
       }
@@ -345,62 +477,61 @@ class RetryManager {
       }
     }
   }
+
   /**
- * Move due retries from the delayed ZSET to the main queue.
- * The Lua script makes the move atomic.
- */
-async promoteDueRetries() {
-  const delayedQueueKey = `${this.keyPrefix}:delayed`;
-  const mainQueueKey = `${this.keyPrefix}:main`;
+   * Moves due retries from the delayed ZSET to the main queue and returns both
+   * the promoted count and the timestamp of the next remaining scheduled job (if any).
+   */
+  async promoteDueRetriesWithMeta() {
+    const delayedQueueKey = `${this.keyPrefix}:delayed`;
+    const mainQueueKey = `${this.keyPrefix}:main`;
 
- const script = `
-  -- Validate the destination before modifying the delayed queue.
-  local destinationType = redis.call('TYPE', KEYS[2]).ok
+    const result = await execLua(
+      this.redis,
+      "rqPromoteDueRetries",
+      PROMOTE_DUE_RETRIES_SPEC,
+      [delayedQueueKey, mainQueueKey],
+      [Date.now(), PROMOTE_BATCH_SIZE]
+    );
 
-  if destinationType ~= 'none' and destinationType ~= 'list' then
-    return redis.error_reply(
-      'Main queue key must be a Redis list'
-    )
-  end
+    let promotedIds = [];
+    let nextExecuteAt = null;
 
-  local jobs = redis.call(
-    'ZRANGEBYSCORE',
-    KEYS[1],
-    '-inf',
-    ARGV[1],
-    'LIMIT',
-    0,
-    ARGV[2]
-  )
+    if (Array.isArray(result)) {
+      promotedIds = Array.isArray(result[0]) ? result[0] : [];
+      if (result[1] !== null && result[1] !== undefined && result[1] !== false) {
+        const parsedScore = Number(result[1]);
+        if (Number.isFinite(parsedScore)) {
+          nextExecuteAt = parsedScore;
+        }
+      }
+    }
 
-  for _, job in ipairs(jobs) do
-    if redis.call('ZREM', KEYS[1], job) == 1 then
-      redis.call('RPUSH', KEYS[2], job)
-      if KEYS[3] and KEYS[3] ~= '' then
-        local ok, obj = pcall(cjson.decode, job)
-        if ok and obj and obj.id then
-          local jobKey = KEYS[3] .. ':job:' .. obj.id
-          if redis.call('EXISTS', jobKey) == 1 then
-            redis.call('HSET', jobKey, 'state', 'waiting')
-          end
-        end
-      end
-    end
-  end
+    if (promotedIds.length > 0 && this.jobStateManager) {
+      const jobKeys = promotedIds.map((id) => this.jobStateManager.jobKey(id));
+      await execLua(
+        this.redis,
+        "rqMarkWaitingBatch",
+        MARK_WAITING_BATCH_SPEC,
+        jobKeys,
+        []
+      );
+    }
 
-  return #jobs
-`;
+    return {
+      promotedCount: promotedIds.length,
+      nextExecuteAt
+    };
+  }
 
-  return this.redis.eval(
-    script,
-    3,
-    delayedQueueKey,
-    mainQueueKey,
-    this.keyPrefix,
-    Date.now(),
-    100
-  );
-}
+  /**
+   * Move due retries from the delayed ZSET to the main queue.
+   * Returns the number of promoted jobs.
+   */
+  async promoteDueRetries() {
+    const { promotedCount } = await this.promoteDueRetriesWithMeta();
+    return promotedCount;
+  }
 }
 
 RetryManager.validateBackoffOptions = validateBackoffOptions;

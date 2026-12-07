@@ -268,8 +268,19 @@ export interface BackoffOptions<T = any> {
 
   /**
    * Custom backoff callback when strategy is "custom".
+   *
+   * @remarks
+   * Functions cannot be serialized to Redis. Define `fn` at the queue or worker (`process()`)
+   * level for distributed-safe execution across restarts and multiple workers, or use
+   * declarative `delays` for per-job custom schedules.
    */
   fn?: CustomBackoffFn<T>;
+
+  /**
+   * Declarative per-attempt delay schedule in milliseconds (e.g. `[1000, 5000, 30000]`).
+   * Serialized in Redis so per-job schedules survive restarts and distributed workers.
+   */
+  delays?: number[];
 
   /**
    * Maximum number of retry attempts before routing to the DLQ.
@@ -365,6 +376,11 @@ export interface QueueOptions {
   jitter?: boolean;
 
   /**
+   * Declarative per-attempt delay schedule in milliseconds (e.g. `[1000, 5000, 30000]`).
+   */
+  delays?: number[];
+
+  /**
    * Configurable retry backoff engine options, strategy name, or custom function.
    */
   backoff?: BackoffOptions | BackoffStrategy | CustomBackoffFn;
@@ -375,10 +391,19 @@ export interface QueueOptions {
    * @remarks
    * For Redis Cluster deployments, `keyPrefix` MUST contain a Redis hash tag (e.g. `"{rq}"`),
    * ensuring that all multi-key Lua scripts and BLMOVE operations map to the same hash slot.
+   * When cluster mode is detected and `autoHashTag` is enabled (default `true`), untagged
+   * prefixes are automatically wrapped as `{keyPrefix}`.
    *
    * @default "rq"
    */
   keyPrefix?: string;
+
+  /**
+   * Automatically wraps `keyPrefix` in `{...}` hash tags when Redis Cluster mode is detected.
+   * Set to `false` to disable auto-wrapping (emits a CROSSSLOT warning if untagged).
+   * @default true
+   */
+  autoHashTag?: boolean;
 
   /**
    * Interval in milliseconds at which the stalled job recovery scheduler runs.
@@ -404,10 +429,24 @@ export interface QueueOptions {
   jobTimeout?: number;
 
   /**
-   * Polling interval in milliseconds used by paused workers to coordinate across Redis instances.
+   * Maximum time in milliseconds to wait for cooperative handler cleanup after `jobTimeout`
+   * triggers before releasing the concurrency slot and scheduling retry/DLQ.
+   * @default Math.min(5000, lockDuration)
+   */
+  timeoutGracePeriod?: number;
+
+  /**
+   * Fallback polling interval in milliseconds used by paused workers only when Pub/Sub is unavailable.
    * @default 50
    */
   pausePollInterval?: number;
+
+  /**
+   * Maximum sleep interval in milliseconds for the adaptive delayed job scheduler between checks.
+   * Early wakeups happen immediately via Pub/Sub when earlier delayed jobs are enqueued.
+   * @default 5000
+   */
+  maxDelayedPollInterval?: number;
 
   /**
    * Default retention policy for completed jobs (true to remove immediately, count number, or { age, count } object).
@@ -505,6 +544,11 @@ export interface EnqueueOptions {
   jitter?: boolean;
 
   /**
+   * Declarative per-attempt delay schedule in milliseconds for this job (distributed-safe).
+   */
+  delays?: number[];
+
+  /**
    * Retention policy for when this job completes successfully (overrides queue default).
    */
   removeOnComplete?: RetentionOption;
@@ -549,6 +593,17 @@ export interface ProcessOptions {
    * Optional worker-level execution timeout in milliseconds, overriding the queue default.
    */
   jobTimeout?: number;
+
+  /**
+   * Worker-level grace period in milliseconds to wait for cooperative cleanup after a timeout
+   * before releasing the concurrency slot.
+   */
+  timeoutGracePeriod?: number;
+
+  /**
+   * Declarative per-attempt delay schedule in milliseconds for this worker.
+   */
+  delays?: number[];
 
   /**
    * Configurable retry backoff engine options, strategy name, or custom function for this worker.

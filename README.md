@@ -4,11 +4,11 @@
 [![status](https://img.shields.io/badge/status-actively%20maintained-brightgreen?style=flat-square)](https://github.com/resilient-queue/resilient-queue)
 [![production ready](https://img.shields.io/badge/production-ready-blue?style=flat-square)](https://github.com/resilient-queue/resilient-queue)
 [![license](https://img.shields.io/npm/l/@mayurbhusare/resilient-queue?style=flat-square&color=blue)](./LICENSE)
-[![tests](https://img.shields.io/badge/tests-194%20passed-brightgreen?style=flat-square)](https://github.com/resilient-queue/resilient-queue)
+[![tests](https://img.shields.io/badge/tests-211%20passed-brightgreen?style=flat-square)](https://github.com/resilient-queue/resilient-queue)
 
 A lightweight, production-grade, Redis-backed job queue for Node.js.
 
-Built for resilience, **`@mayurbhusare/resilient-queue`** provides crash-durable in-flight job durability (stalled job recovery), persistent exponential backoff retries, Dead-Letter Queue (DLQ) routing, atomic enqueue-time idempotency guarantees, scheduled delayed jobs, high-throughput pipeline batch enqueuing (`enqueueMany`), real-time queue metrics (`getMetrics`), distributed pause/resume coordination (`pause`, `resume`, `isPaused`), in-memory worker concurrency, and graceful shutdown — with zero framework bloat and only two lean dependencies (`ioredis` and `uuid`).
+Built for resilience, **`@mayurbhusare/resilient-queue`** provides crash-durable in-flight job durability (stalled job recovery), persistent exponential backoff retries, Dead-Letter Queue (DLQ) routing, atomic single-round-trip enqueue-time idempotency guarantees, scheduled delayed jobs, high-throughput pipeline batch enqueuing (`enqueueMany`), real-time queue metrics (`getMetrics`), Pub/Sub-accelerated distributed pause/resume coordination (`pause`, `resume`, `isPaused`), in-memory worker concurrency, and graceful shutdown — with zero framework bloat and a single runtime dependency (`ioredis`).
 
 ---
 
@@ -17,7 +17,7 @@ Built for resilience, **`@mayurbhusare/resilient-queue`** provides crash-durable
 - **Job State Persistence & `getJob()`**: Persist job lifecycle states (`waiting`, `active`, `delayed`, `completed`, `failed`), execution timing, return values, and failure diagnostics in Redis hashes (`rq:job:<id>`) queryable via `queue.getJob(id)`.
 - **Real-Time Job Progress Tracking**: Asynchronously report and stream job progress during worker execution via `job.updateProgress(progress)` or `queue.updateJobProgress(id, progress)` with automatic `progress` lifecycle events.
 - **Configurable Job Retention Policies**: Automatic cleanup and lifecycle pruning of completed and failed jobs with boolean (`removeOnComplete`, `removeOnFail`), count-based (`count`), or TTL age-based (`age`) retention policies.
-- **Crash-Proof Job Durability**: Uses atomic `BLMOVE` (with `BRPOPLPUSH` fallback) to move active jobs to `rq:active`. In-flight jobs are never deleted from Redis during processing. If a worker crashes, an active visibility heartbeat detects the abandoned job and safely recovers it.
+- **Crash-Proof Job Durability**: Uses atomic `BLMOVE` (with `BRPOPLPUSH` fallback) to move ID-referenced job pointers from `rq:main` to `rq:active`, keeping full job payloads once in `rq:job:<id>`. If a worker crashes, an active visibility heartbeat detects the abandoned job and safely recovers it.
 - **Real-Time Queue Metrics**: Inspect job counts across waiting, active, delayed, and dead-letter queue states (`getMetrics()`) in a single network round-trip using an `ioredis` pipeline.
 - **Distributed Pause & Resume**: Pause and resume job consumption locally and across distributed worker processes with atomic Redis coordination (`pause()`, `resume()`, `isPaused()`), active-job draining, and idempotent state transitions.
 - **Fencing Tokens & Lease Revocation**: Per-dequeue fencing tokens (`lockToken`) protect against stale workers renewing or releasing successor workers' locks. Lease loss is surfaced to handlers via `job.signal` (`AbortSignal`) and `job.isLeaseLost`.
@@ -204,7 +204,7 @@ await queue.enqueue({ orderId: 101 }, { jobTimeout: 1000 });
 
 - **Cooperative Cancellation via `AbortSignal`**: When a timeout triggers, `job.signal` is aborted with a `JobTimeoutError`. Pass `job.signal` to compatible APIs (e.g., `fetch`, child processes, database drivers) to cancel ongoing I/O immediately.
 - **Retry & DLQ Pipeline Integration**: `JobTimeoutError` extends `RetryableError`. Timed-out jobs are automatically retried with exponential backoff up to `maxRetries` before routing to the DLQ.
-- **Lock Safety & Race Protection**: The visibility lock in Redis is held safely until the worker handler settles, preventing another worker from executing the job concurrently due to unsafe premature lock release. Late handler resolutions and rejections are ignored safely without marking the timed-out job as completed or triggering unhandled rejections.
+- **Lock Safety & Race Protection**: On timeout, the worker waits up to `timeoutGracePeriod` (default `Math.min(5000, lockDuration)`) for cooperative handler cleanup before releasing the concurrency slot and scheduling retry/DLQ, preventing hung handlers from starving the worker pool. Late handler resolutions and rejections are ignored safely without marking the timed-out job as completed or triggering unhandled rejections.
 - **Zero Overhead When Disabled**: When `jobTimeout` is omitted or set to `null`, timeouts are disabled and exact legacy execution semantics are preserved.
 
 ---
@@ -260,7 +260,7 @@ await queue.enqueue({ endpoint: "/api/sync" }, {
 | :--- | :--- | :--- | :--- |
 | **`exponential`** (default) | `min(maxDelay, baseDelay * 2^attempt)` | Optional AWS Equal Jitter: `[capped / 2, capped]` | `baseDelay: 500ms`, `maxDelay: 60000ms`, `jitter: false` |
 | **`fixed`** | Constant `baseDelay` | Optional ±20% random variation: `[baseDelay * 0.8, baseDelay * 1.2]` | `baseDelay: 500ms`, `jitter: false` |
-| **`custom`** | `fn(attempt, error, job) => number \| Promise<number>` | Dynamic / determined by user callback | Required `fn` callback |
+| **`custom`** | `fn(attempt, error, job) => number \| Promise<number>` | Dynamic / determined by user callback | Required `fn` callback (define at queue/worker level for distributed safety; use `delays` array for serializable per-job schedules) |
 
 ### Three-Level Configuration Precedence
 
@@ -352,7 +352,7 @@ await queue.resume();
 
 ### Key Pause/Resume Guarantees
 
-- **Immediate Local & Prompt Remote Response**: Calling `pause()` or `resume()` sets an in-memory flag immediately and coordinates with Redis. Remote workers detect state changes promptly and synchronize their local flags.
+- **Immediate Local & Pub/Sub Remote Wakeup**: Calling `pause()` or `resume()` sets an in-memory flag immediately and broadcasts over a lightweight Redis Pub/Sub control channel (`<keyPrefix>:control`) for instant distributed coordination without per-job `GET` round-trips or idle polling.
 - **Active Job Draining**: In-flight jobs currently being executed by workers continue processing and finish normally. No new jobs are dequeued while paused.
 - **Producer Availability**: Both `enqueue()` and `enqueueMany()` remain completely available while paused. Enqueued jobs wait safely in the main queue until resumed.
 - **Idempotency & Safe Error Handling**: Repeated calls to `pause()` or `resume()` are idempotent and do not emit duplicate events. If Redis encounters a network error, local state is safely preserved without leaving inconsistent states.
@@ -472,16 +472,17 @@ All keys are namespaced by the configured `keyPrefix` (default: `"rq"`):
 
 | Redis Key | Redis Type | Description |
 | :--- | :---: | :--- |
-| `<keyPrefix>:main` | `List` | Primary FIFO queue where new, promoted retries, and recovered jobs await consumption. |
-| `<keyPrefix>:active` | `List` | In-flight jobs currently being processed by workers. |
+| `<keyPrefix>:main` | `List` | Primary FIFO queue storing waiting job IDs awaiting consumption. |
+| `<keyPrefix>:active` | `List` | In-flight job IDs currently being processed by workers. |
 | `<keyPrefix>:locks` | `Sorted Set` | Active job visibility locks periodically extended by worker heartbeats. |
 | `<keyPrefix>:lock_tokens` | `Hash` | Per-dequeue fencing tokens preventing stale workers from modifying active locks. |
-| `<keyPrefix>:stalled_meta` | `Hash` | External recovery metadata preserving raw JSON payloads without Lua serialization distortion. |
-| `<keyPrefix>:delayed` | `Sorted Set` | Scheduled retries waiting for backoff delay to elapse. Score is execution timestamp (ms). |
-| `<keyPrefix>:dlq` | `List` | Dead-Letter Queue storing exhausted, fatal, or poison pill failed jobs with failure metadata. |
+| `<keyPrefix>:stalled_meta` | `Hash` | External recovery metadata (`stalledCount`, `attempt`, `failureReason`). |
+| `<keyPrefix>:delayed` | `Sorted Set` | Scheduled delayed/retry job IDs. Score is execution timestamp (ms). |
+| `<keyPrefix>:dlq` | `List` | Dead-Letter Queue storing permanently failed job IDs. |
 | `<keyPrefix>:idempotency:<key>` | `String` | Idempotency key mapping to registered candidate job ID with optional TTL expiration (`EX`). |
 | `<keyPrefix>:paused` | `String` | Shared pause flag (`"1"`) coordinating pause state across distributed workers. |
-| `<keyPrefix>:job:<id>` | `Hash` | Persistent job state record, execution timestamps, progress, return values, and failure diagnostics. |
+| `<keyPrefix>:control` | `Pub/Sub Channel` | Lightweight control channel for instant pause/resume and early delayed-scheduler wakeups. |
+| `<keyPrefix>:job:<id>` | `Hash` | Persistent single-source-of-truth job record, payload, timestamps, progress, return values, and failure diagnostics. |
 | `<keyPrefix>:completed` | `Sorted Set` | Index of completed job IDs ordered by completion timestamp for count-based retention pruning. |
 | `<keyPrefix>:failed` | `Sorted Set` | Index of failed job IDs ordered by failure timestamp for count-based retention pruning. |
 

@@ -193,7 +193,7 @@ queue.process(async (job) => {
 
 ### DLQ Entry Schema
 
-Jobs in `rq:dlq` are serialized JSON objects containing the original payload plus diagnostics:
+`<keyPrefix>:dlq` stores the failed `jobId` references, while the full job record (payload, attempts, timestamps, and diagnostics) lives in `<keyPrefix>:job:<id>`. Calling `await queue.getDLQ()` hydrates each DLQ entry into a complete `DLQJob` object:
 
 ```json
 {
@@ -215,16 +215,16 @@ Jobs in `rq:dlq` are serialized JSON objects containing the original payload plu
 
 ### Inspecting the DLQ
 
-Inspect DLQ jobs directly using any Redis client:
+Inspect DLQ jobs using `queue.getDLQ()` (or query `rq:dlq` IDs and `rq:job:<id>` hashes):
 
 ```javascript
-const Redis = require("ioredis");
-const redis = new Redis("redis://127.0.0.1:6379");
+const { ResilientQueue } = require("@mayurbhusare/resilient-queue");
+const queue = new ResilientQueue({ redisUrl: "redis://127.0.0.1:6379" });
 
 async function viewDLQ() {
-  const jobs = await redis.lrange("rq:dlq", 0, 9);
-  for (const raw of jobs) {
-    const job = JSON.parse(raw);
+  const { total, jobs } = await queue.getDLQ({ start: 0, limit: 10 });
+  console.log(`Total in DLQ: ${total}`);
+  for (const job of jobs) {
     console.log(`Failed Job ${job.id}:`);
     console.log(`  Reason: ${job.failureReason}`);
     console.log(`  Attempts: ${job.attempt}`);
@@ -235,20 +235,11 @@ async function viewDLQ() {
 
 ### Draining or Reprocessing DLQ Jobs
 
-To reprocess failed jobs after resolving a downstream outage:
+To reprocess failed jobs atomically after resolving a downstream outage:
 
 ```javascript
-async function reprocessDLQ(queue, redis) {
-  let rawJob;
-  while ((rawJob = await redis.rpop("rq:dlq")) !== null) {
-    const job = JSON.parse(rawJob);
-    console.log(`Re-enqueuing DLQ job: ${job.id}`);
-    
-    // Re-enqueue with original payload and idempotency key
-    await queue.enqueue(job.data, {
-      idempotencyKey: job.idempotencyKey,
-      ttlSeconds: job.ttlSeconds
-    });
-  }
+async function reprocessDLQ(queue) {
+  const requeued = await queue.retryAllDLQ({ limit: 50 });
+  console.log(`Requeued ${requeued} DLQ jobs back to main queue`);
 }
 ```

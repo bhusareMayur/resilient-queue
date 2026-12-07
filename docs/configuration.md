@@ -48,17 +48,21 @@ const queue = new ResilientQueue(options);
 | `consumer` | `Redis \| Cluster \| object \| string` | *(Optional)* | Explicit client instance or connection options for the blocking consumer connection. |
 | `maxRetries` | `number` | `3` | Maximum retry attempts before moving a failed job to the DLQ. |
 | `baseDelay` | `number` | `500` | Base retry delay in milliseconds for exponential backoff (`baseDelay * 2^attempt`). |
-| `keyPrefix` | `string` | `"rq"` | Redis key namespace. On Redis Cluster, must include a hash tag like `"{rq}"`. |
+| `keyPrefix` | `string` | `"rq"` | Redis key namespace. On Redis Cluster, automatically wrapped as `{keyPrefix}` when `autoHashTag` is `true` (default). |
+| `autoHashTag` | `boolean` | `true` | Automatically wraps untagged `keyPrefix` in `{...}` when Redis Cluster mode is detected. |
 | `stalledInterval` | `number` | `15000` | Interval in milliseconds between stalled job recovery checks. |
 | `lockDuration` | `number` | `30000` | Visibility lock lease duration in milliseconds before an unacknowledged job is considered stalled. |
 | `maxStalledCount` | `number` | `1` | Maximum times a job can stall (worker crash) before being routed to the DLQ. |
+| `jobTimeout` | `number` | `null` | Default execution timeout in milliseconds for jobs processed by this queue. |
+| `timeoutGracePeriod` | `number` | `min(5000, lockDuration)` | Grace period in milliseconds to wait for cooperative cleanup after `jobTimeout` triggers before releasing the concurrency slot. |
+| `maxDelayedPollInterval` | `number` | `5000` | Maximum sleep duration in milliseconds for the adaptive delayed scheduler (wakes early via Pub/Sub on earlier delayed jobs). |
 
 ---
 
 ## Redis Connection Formats
 
 `ResilientQueue` uses a dual-connection architecture under the hood:
-1. **Producer Connection**: For non-blocking commands (`RPUSH`, `SET`, `ZADD`, `eval`, etc.).
+1. **Producer Connection**: For non-blocking commands (`EVALSHA`, `HSET`, `ZADD`, `PUBLISH`, etc.).
 2. **Consumer Connection**: For blocking operations (`BLMOVE` / `BRPOPLPUSH`).
 
 The library automatically manages connection duplication according to the format provided.
@@ -230,20 +234,20 @@ In Redis Cluster, multi-key commands and Lua scripts can only operate across key
 - `<keyPrefix>:dlq`
 - `<keyPrefix>:idempotency:<idempotencyKey>`
 
-To guarantee that all of these keys map to the same hash slot, **you must wrap your `keyPrefix` in Redis hash tags `{...}`**:
+To guarantee that all of these keys map to the same hash slot, **your `keyPrefix` must include Redis hash tags `{...}`**. When Redis Cluster mode is detected, `ResilientQueue` automatically wraps untagged `keyPrefix` values (e.g., `"orders"` becomes `"{orders}"`, `"rq"` becomes `"{rq}"`) unless `autoHashTag: false` is set:
 
 ```javascript
 const queue = new ResilientQueue({
   cluster: [{ host: "127.0.0.1", port: 7000 }],
-  keyPrefix: "{orders-queue}" // Curly braces pin all keys for this queue to one hash slot
+  keyPrefix: "{orders-queue}" // Explicit hash tag (untagged prefixes are also auto-wrapped by default)
 });
 ```
 
 > [!WARNING]
-> Without hash tags in `keyPrefix`, Redis Cluster will throw:
+> If you disable auto-wrapping (`autoHashTag: false`) without providing hash tags in `keyPrefix`, `ResilientQueue` emits a warning and Redis Cluster will throw:
 > `CROSSSLOT Keys in request don't hash to the same slot`.
 >
-> **Single-Shard Queue Constraint**: Pinning keys to a single hash slot guarantees transactional atomicity across operations. Consequently, an individual queue instance is served by a single Redis Cluster master node; a single queue cannot be split across multiple shards.
+> **Single-Shard Queue Constraint**: Pinning keys to a single hash slot guarantees transactional atomicity across operations (and all Lua scripts declare every accessed key in `KEYS` for strict cluster slot and Redis 7 ACL compliance). Consequently, an individual queue instance is served by a single Redis Cluster master node; a single queue cannot be split across multiple shards.
 
 ---
 

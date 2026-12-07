@@ -345,7 +345,8 @@ await queue.close();
       createdAt: Date.now()
     };
 
-    await redis.rpush("rq:active", JSON.stringify(crashedJob));
+    await queue.jobStateManager.saveJob(crashedJob, "active");
+    await redis.rpush("rq:active", crashedJob.id);
     await redis.zadd("rq:locks", Date.now() - 500, crashedJob.id);
 
     let processedJob = null;
@@ -386,7 +387,8 @@ await queue.close();
       createdAt: Date.now()
     };
 
-    await redis.rpush("rq:active", JSON.stringify(crashedJob));
+    await queue.jobStateManager.saveJob(crashedJob, "active");
+    await redis.rpush("rq:active", crashedJob.id);
     await redis.zadd("rq:locks", Date.now() - 500, crashedJob.id);
 
     let processed = false;
@@ -422,7 +424,8 @@ await queue.close();
       createdAt: Date.now()
     };
 
-    await redis.rpush("rq:active", JSON.stringify(poisonJob));
+    await queue.jobStateManager.saveJob(poisonJob, "active");
+    await redis.rpush("rq:active", poisonJob.id);
     await redis.zadd("rq:locks", Date.now() - 500, poisonJob.id);
 
     queue.process(async () => {});
@@ -431,10 +434,9 @@ await queue.close();
 
     const dlqItems = await redis.lrange("rq:dlq", 0, -1);
     expect(dlqItems.length).toBe(1);
+    expect(dlqItems[0]).toBe("poison-job-1");
 
-    const dlqJob = JSON.parse(dlqItems[0]);
-    expect(dlqJob.id).toBe("poison-job-1");
-    const meta = await queue.getJobMetadata(dlqJob.id);
+    const meta = await queue.getJobMetadata(dlqItems[0]);
     expect(meta.stalledCount).toBe(2);
     expect(meta.failureReason).toContain("Job stalled more than maxStalledCount times");
     expect(await redis.llen("rq:active")).toBe(0);
@@ -472,7 +474,7 @@ await queue.close();
     const jobId = "fenced-job-1";
     const tokenA = "token-A";
     const tokenB = "token-B";
-    const rawJob = JSON.stringify({ id: jobId, data: { test: "fencing" } });
+    const rawJob = jobId;
 
     // Worker A acquires lock with tokenA
     await queue.stalledJobManager.acquireLock(jobId, tokenA);
@@ -566,8 +568,8 @@ await queue.close();
       createdAt: Date.now()
     };
 
-    const rawJobString = JSON.stringify(crashedJob);
-    await redis.rpush("rq:active", rawJobString);
+    await queue.jobStateManager.saveJob(crashedJob, "active");
+    await redis.rpush("rq:active", crashedJob.id);
     await redis.zadd("rq:locks", Date.now() - 500, crashedJob.id);
 
     let recoveredJobData = null;
@@ -621,10 +623,12 @@ describe("Atomic Enqueue-Time Idempotency", () => {
 
     const mainItems = await redis.lrange("rq:main", 0, -1);
     expect(mainItems.length).toBe(1);
-    const parsed = JSON.parse(mainItems[0]);
-    expect(parsed.id).toBe(jobId);
-    expect(parsed.idempotencyKey).toBeNull();
-    expect(parsed.data).toEqual({ test: "no-idempotency" });
+    expect(mainItems[0]).toBe(jobId);
+
+    const stored = await queue.getJob(jobId);
+    expect(stored.id).toBe(jobId);
+    expect(stored.idempotencyKey).toBeNull();
+    expect(stored.data).toEqual({ test: "no-idempotency" });
   });
 
   test("enqueues job with null options normally", async () => {
@@ -634,10 +638,12 @@ describe("Atomic Enqueue-Time Idempotency", () => {
 
     const mainItems = await redis.lrange("rq:main", 0, -1);
     expect(mainItems.length).toBe(1);
-    const parsed = JSON.parse(mainItems[0]);
-    expect(parsed.id).toBe(jobId);
-    expect(parsed.idempotencyKey).toBeNull();
-    expect(parsed.data).toEqual({ test: "null-options" });
+    expect(mainItems[0]).toBe(jobId);
+
+    const stored = await queue.getJob(jobId);
+    expect(stored.id).toBe(jobId);
+    expect(stored.idempotencyKey).toBeNull();
+    expect(stored.data).toEqual({ test: "null-options" });
   });
 
     test("first enqueue with a new key inserts exactly one job", async () => {
@@ -649,10 +655,11 @@ describe("Atomic Enqueue-Time Idempotency", () => {
 
       const mainItems = await redis.lrange("rq:main", 0, -1);
       expect(mainItems.length).toBe(1);
+      expect(mainItems[0]).toBe(jobId);
 
-      const parsed = JSON.parse(mainItems[0]);
-      expect(parsed.id).toBe(jobId);
-      expect(parsed.idempotencyKey).toBe("new-key-1");
+      const stored = await queue.getJob(jobId);
+      expect(stored.id).toBe(jobId);
+      expect(stored.idempotencyKey).toBe("new-key-1");
 
       const storedKeyVal = await redis.get("rq:idempotency:new-key-1");
       expect(storedKeyVal).toBe(jobId);
@@ -688,7 +695,8 @@ describe("Atomic Enqueue-Time Idempotency", () => {
 
       const mainItems = await redis.lrange("rq:main", 0, -1);
       expect(mainItems.length).toBe(1);
-      expect(JSON.parse(mainItems[0]).data).toEqual({ step: 1 });
+      const stored = await queue.getJob(mainItems[0]);
+      expect(stored.data).toEqual({ step: 1 });
     });
 
     test("concurrent enqueue calls with the same key produce only one queued job and consistent job ID", async () => {
@@ -712,7 +720,8 @@ describe("Atomic Enqueue-Time Idempotency", () => {
       // Only 1 job in Redis main queue
       expect(await redis.llen("rq:main")).toBe(1);
       const mainItems = await redis.lrange("rq:main", 0, -1);
-      const queuedJob = JSON.parse(mainItems[0]);
+      expect(mainItems[0]).toBe(firstId);
+      const queuedJob = await queue.getJob(firstId);
       expect(queuedJob.id).toBe(firstId);
       expect(queuedJob.idempotencyKey).toBe("concurrent-key");
     });
@@ -855,7 +864,8 @@ describe("Atomic Enqueue-Time Idempotency", () => {
       expect(executionAttempts).toBe(2); // initial attempt + 1 retry (maxRetries = 1)
       const dlqItems = await redis.lrange("rq:dlq", 0, -1);
       expect(dlqItems.length).toBe(1);
-      const dlqJob = JSON.parse(dlqItems[0]);
+      expect(dlqItems[0]).toBe(jobId);
+      const dlqJob = await queue.getJob(jobId);
       expect(dlqJob.id).toBe(jobId);
       expect(dlqJob.idempotencyKey).toBe("retry-test-key");
 
@@ -931,7 +941,9 @@ describe("Atomic Enqueue-Time Idempotency", () => {
         createdAt: Date.now()
       };
 
-      await redis.rpush("rq:main", JSON.stringify(job1), JSON.stringify(job2));
+      await queue.jobStateManager.saveJob(job1, "waiting");
+      await queue.jobStateManager.saveJob(job2, "waiting");
+      await redis.rpush("rq:main", job1.id, job2.id);
 
       await waitForCondition(
         async () => executionCount === 1 && (await redis.llen("rq:main")) === 0 && (await redis.llen("rq:active")) === 0,
@@ -1318,10 +1330,12 @@ describe("Native Dead-Letter Queue (DLQ) Management API", () => {
   });
 
   test("getDLQ safely handles corrupted JSON entries without crashing", async () => {
-    await redis.rpush("rq:dlq", JSON.stringify({ id: "valid-1", data: { ok: true } }));
+    await queue.jobStateManager.saveJob({ id: "valid-1", data: { ok: true } }, "failed");
+    await queue.jobStateManager.saveJob({ id: "valid-2", data: { ok: true } }, "failed");
+    await redis.rpush("rq:dlq", "valid-1");
     await redis.rpush("rq:dlq", "{invalid-json-content-bad");
-    await redis.rpush("rq:dlq", "not-even-an-object");
-    await redis.rpush("rq:dlq", JSON.stringify({ id: "valid-2", data: { ok: true } }));
+    await redis.rpush("rq:dlq", "[1, 2, 3]");
+    await redis.rpush("rq:dlq", "valid-2");
 
     const res = await queue.getDLQ({ start: 0, limit: 10 });
     expect(res.total).toBe(4);
@@ -1337,14 +1351,14 @@ describe("Native Dead-Letter Queue (DLQ) Management API", () => {
 
     expect(res.jobs[2].id).toBeNull();
     expect(res.jobs[2].corrupted).toBe(true);
-    expect(res.jobs[2].raw).toBe("not-even-an-object");
+    expect(res.jobs[2].raw).toBe("[1, 2, 3]");
 
     expect(res.jobs[3].id).toBe("valid-2");
   });
 
   test("getDLQ merges metadata from stalled_meta when available", async () => {
-    const rawJob = { id: "stalled-in-dlq", data: { test: 1 } };
-    await redis.rpush("rq:dlq", JSON.stringify(rawJob));
+    await queue.jobStateManager.saveJob({ id: "stalled-in-dlq", data: { test: 1 } }, "failed");
+    await redis.rpush("rq:dlq", "stalled-in-dlq");
     await redis.hset("rq:stalled_meta", "stalled-in-dlq", JSON.stringify({
       stalledCount: 2,
       lastStalledAt: 12345,
@@ -1388,7 +1402,16 @@ describe("Native Dead-Letter Queue (DLQ) Management API", () => {
       lockToken: "token-abc"
     };
 
-    await redis.rpush("rq:dlq", JSON.stringify(failedJob));
+    await queue.jobStateManager.saveJob(failedJob, "failed");
+    await redis.hset("rq:job:retry-target", {
+      failedAt: "2000",
+      failureReason: "Network timeout",
+      lastError: "Connection refused",
+      retriedAt: "1500",
+      lastStalledAt: "1800",
+      lockToken: "token-abc"
+    });
+    await redis.rpush("rq:dlq", "retry-target");
     await redis.hset("rq:stalled_meta", "retry-target", JSON.stringify({ stalledCount: 2 }));
 
     const retried = await queue.retryDLQJob("retry-target");
@@ -1400,12 +1423,13 @@ describe("Native Dead-Letter Queue (DLQ) Management API", () => {
     // Stalled meta should be cleaned
     expect(await redis.hget("rq:stalled_meta", "retry-target")).toBeNull();
 
-    // Main queue should have the job
+    // Main queue should contain only the job ID, and hash metadata should be reset
     const mainJobs = await redis.lrange("rq:main", 0, -1);
-    expect(mainJobs.length).toBe(1);
-    const requeuedJob = JSON.parse(mainJobs[0]);
+    expect(mainJobs).toEqual(["retry-target"]);
+    const requeuedJob = await queue.getJob("retry-target");
 
     expect(requeuedJob.id).toBe("retry-target");
+    expect(requeuedJob.state).toBe("waiting");
     expect(requeuedJob.attempt).toBe(0);
     expect(requeuedJob.stalledCount).toBe(0);
     expect(requeuedJob.failedAt).toBeUndefined();
@@ -1413,10 +1437,10 @@ describe("Native Dead-Letter Queue (DLQ) Management API", () => {
     expect(requeuedJob.lastError).toBeUndefined();
     expect(requeuedJob.retriedAt).toBeUndefined();
     expect(requeuedJob.lastStalledAt).toBeUndefined();
-    expect(requeuedJob.lockToken).toBeUndefined();
+    expect(await redis.hget("rq:job:retry-target", "lockToken")).toBeNull();
     expect(requeuedJob.createdAt).toBe(1000);
 
-    // Verify preservation of empty arrays and large integers (no Lua cjson corruption)
+    // Verify preservation of empty arrays and large integers
     expect(Array.isArray(requeuedJob.data.emptyArr)).toBe(true);
     expect(requeuedJob.data.emptyArr.length).toBe(0);
     expect(Array.isArray(requeuedJob.data.nested.innerArr)).toBe(true);
@@ -1424,7 +1448,8 @@ describe("Native Dead-Letter Queue (DLQ) Management API", () => {
   });
 
   test("retryDLQJob returns false for missing or non-existent job ID", async () => {
-    await redis.rpush("rq:dlq", JSON.stringify({ id: "existing-job", data: 1 }));
+    await queue.jobStateManager.saveJob({ id: "existing-job", data: 1 }, "failed");
+    await redis.rpush("rq:dlq", "existing-job");
 
     expect(await queue.retryDLQJob("non-existent")).toBe(false);
     expect(await queue.retryDLQJob(null)).toBe(false);
@@ -1446,12 +1471,11 @@ describe("Native Dead-Letter Queue (DLQ) Management API", () => {
       data: { action: "send-email" },
       attempt: 2,
       stalledCount: 1,
-      createdAt: Date.now(),
-      failedAt: Date.now(),
-      failureReason: "Worker crashed"
+      createdAt: Date.now()
     };
 
-    await redis.rpush("rq:dlq", JSON.stringify(failedJob));
+    await queue.jobStateManager.saveJob(failedJob, "failed");
+    await redis.rpush("rq:dlq", "worker-reprocess-job");
     const retried = await queue.retryDLQJob("worker-reprocess-job");
     expect(retried).toBe(true);
 
@@ -1463,17 +1487,20 @@ describe("Native Dead-Letter Queue (DLQ) Management API", () => {
 
   test("retryAllDLQ requeues jobs in controlled batches, resets failure metadata, and cleans stalled_meta", async () => {
     for (let i = 0; i < 5; i++) {
-      await redis.rpush("rq:dlq", JSON.stringify({
+      await queue.jobStateManager.saveJob({
         id: `batch-job-${i}`,
         data: { num: i },
-        attempt: 2,
-        failedAt: Date.now(),
+        attempt: 2
+      }, "failed");
+      await redis.hset(`rq:job:batch-job-${i}`, {
+        failedAt: String(Date.now()),
         failureReason: "Some error"
-      }));
+      });
+      await redis.rpush("rq:dlq", `batch-job-${i}`);
       await redis.hset("rq:stalled_meta", `batch-job-${i}`, JSON.stringify({ stalledCount: 1 }));
     }
-    // Also add a corrupted item in DLQ
-    await redis.rpush("rq:dlq", "corrupted-dlq-entry");
+    // Also add a corrupted JSON item in DLQ
+    await redis.rpush("rq:dlq", "{corrupted-dlq-entry");
 
     // Requeue batch of 2
     const firstBatchCount = await queue.retryAllDLQ({ limit: 2 });
@@ -1493,16 +1520,17 @@ describe("Native Dead-Letter Queue (DLQ) Management API", () => {
     expect(await queue.getDLQCount()).toBe(1); // corrupted entry remains in DLQ
 
     const dlqItems = await redis.lrange("rq:dlq", 0, -1);
-    expect(dlqItems[0]).toBe("corrupted-dlq-entry");
+    expect(dlqItems[0]).toBe("{corrupted-dlq-entry");
 
     // Check main queue jobs have reset metadata
     const mainItems = await redis.lrange("rq:main", 0, -1);
-    for (const item of mainItems) {
-      const parsed = JSON.parse(item);
-      expect(parsed.attempt).toBe(0);
-      expect(parsed.stalledCount).toBe(0);
-      expect(parsed.failedAt).toBeUndefined();
-      expect(parsed.failureReason).toBeUndefined();
+    for (const id of mainItems) {
+      const stored = await queue.getJob(id);
+      expect(stored.state).toBe("waiting");
+      expect(stored.attempt).toBe(0);
+      expect(stored.stalledCount).toBe(0);
+      expect(stored.failedAt).toBeUndefined();
+      expect(stored.failureReason).toBeUndefined();
     }
   });
 
@@ -1513,8 +1541,10 @@ describe("Native Dead-Letter Queue (DLQ) Management API", () => {
   });
 
   test("removeDLQJob removes a specific failed job and cleans associated metadata", async () => {
-    await redis.rpush("rq:dlq", JSON.stringify({ id: "job-remove-1", data: 1 }));
-    await redis.rpush("rq:dlq", JSON.stringify({ id: "job-remove-2", data: 2 }));
+    await queue.jobStateManager.saveJob({ id: "job-remove-1", data: 1 }, "failed");
+    await queue.jobStateManager.saveJob({ id: "job-remove-2", data: 2 }, "failed");
+    await redis.rpush("rq:dlq", "job-remove-1");
+    await redis.rpush("rq:dlq", "job-remove-2");
     await redis.hset("rq:stalled_meta", "job-remove-1", JSON.stringify({ stalledCount: 1 }));
     await redis.hset("rq:stalled_meta", "job-remove-2", JSON.stringify({ stalledCount: 1 }));
 
@@ -1536,10 +1566,11 @@ describe("Native Dead-Letter Queue (DLQ) Management API", () => {
     expect(await queue.purgeDLQ()).toBe(0);
 
     for (let i = 0; i < 3; i++) {
-      await redis.rpush("rq:dlq", JSON.stringify({ id: `purge-${i}`, data: i }));
+      await queue.jobStateManager.saveJob({ id: `purge-${i}`, data: i }, "failed");
+      await redis.rpush("rq:dlq", `purge-${i}`);
       await redis.hset("rq:stalled_meta", `purge-${i}`, JSON.stringify({ stalledCount: 1 }));
     }
-    await redis.rpush("rq:dlq", "malformed-json-entry");
+    await redis.rpush("rq:dlq", "{malformed-json-entry");
 
     // Also set an active/delayed job metadata in stalled_meta which should NOT be touched
     await redis.hset("rq:stalled_meta", "unrelated-active-job", JSON.stringify({ stalledCount: 1 }));
@@ -1559,7 +1590,8 @@ describe("Native Dead-Letter Queue (DLQ) Management API", () => {
 
   test("concurrent operations handle race conditions safely and atomically", async () => {
     const job = { id: "concurrent-target", data: { test: "race" }, attempt: 2 };
-    await redis.rpush("rq:dlq", JSON.stringify(job));
+    await queue.jobStateManager.saveJob(job, "failed");
+    await redis.rpush("rq:dlq", "concurrent-target");
 
     // Two workers attempt to retry the same job concurrently
     const [retry1, retry2] = await Promise.all([
@@ -1575,7 +1607,8 @@ describe("Native Dead-Letter Queue (DLQ) Management API", () => {
     expect(await queue.getDLQCount()).toBe(0);
 
     // Now test concurrent remove and retry
-    await redis.rpush("rq:dlq", JSON.stringify({ id: "race-job-2", data: 2 }));
+    await queue.jobStateManager.saveJob({ id: "race-job-2", data: 2 }, "failed");
+    await redis.rpush("rq:dlq", "race-job-2");
     const [remRes, retRes] = await Promise.all([
       queue.removeDLQJob("race-job-2"),
       queue.retryDLQJob("race-job-2")
@@ -1630,12 +1663,13 @@ describe("Delayed Jobs directly from enqueue()", () => {
     const items = await redis.zrangebyscore("rq:delayed", "-inf", "+inf", "WITHSCORES");
     expect(items.length).toBe(2);
 
-    const [rawJob, scoreStr] = items;
+    const [queuedId, scoreStr] = items;
     const score = Number(scoreStr);
     expect(score).toBeGreaterThanOrEqual(before + 5000);
     expect(score).toBeLessThanOrEqual(after + 5000);
+    expect(queuedId).toBe(jobId);
 
-    const job = JSON.parse(rawJob);
+    const job = await queue.getJob(queuedId);
     expect(job.id).toBe(jobId);
     expect(job.data).toEqual({ email: "user@example.com" });
     expect(job.delay).toBe(5000);
@@ -1655,10 +1689,11 @@ describe("Delayed Jobs directly from enqueue()", () => {
     const items = await redis.zrangebyscore("rq:delayed", "-inf", "+inf", "WITHSCORES");
     expect(items.length).toBe(2);
 
-    const [rawJob, scoreStr] = items;
+    const [queuedId, scoreStr] = items;
     expect(Number(scoreStr)).toBe(targetDate.getTime());
+    expect(queuedId).toBe(jobId);
 
-    const job = JSON.parse(rawJob);
+    const job = await queue.getJob(queuedId);
     expect(job.id).toBe(jobId);
     expect(job.runAt).toBe(targetDate.getTime());
   });
@@ -1676,8 +1711,9 @@ describe("Delayed Jobs directly from enqueue()", () => {
 
     const items = await redis.zrangebyscore("rq:delayed", "-inf", "+inf", "WITHSCORES");
     expect(Number(items[1])).toBe(targetTimestamp);
+    expect(items[0]).toBe(jobId);
 
-    const job = JSON.parse(items[0]);
+    const job = await queue.getJob(items[0]);
     expect(job.id).toBe(jobId);
     expect(job.runAt).toBe(targetTimestamp);
   });
@@ -1851,9 +1887,10 @@ describe("High-Throughput Batch Enqueuing (enqueueMany)", () => {
     expect(await redis.llen("rq:main")).toBe(3);
 
     const items = await redis.lrange("rq:main", 0, -1);
-    expect(JSON.parse(items[0]).data).toEqual({ orderId: 1 });
-    expect(JSON.parse(items[1]).data).toEqual({ orderId: 2 });
-    expect(JSON.parse(items[2]).data).toEqual({ orderId: 3 });
+    expect(items).toEqual(jobIds);
+    expect((await queue.getJob(items[0])).data).toEqual({ orderId: 1 });
+    expect((await queue.getJob(items[1])).data).toEqual({ orderId: 2 });
+    expect((await queue.getJob(items[2])).data).toEqual({ orderId: 3 });
   });
 
   test("processes all batch-enqueued jobs with concurrent workers", async () => {
@@ -1894,8 +1931,8 @@ describe("High-Throughput Batch Enqueuing (enqueueMany)", () => {
     expect(await redis.zcard("rq:delayed")).toBe(2);
 
     const mainItems = await redis.lrange("rq:main", 0, -1);
-    expect(JSON.parse(mainItems[0]).data).toEqual({ task: "immediate-1" });
-    expect(JSON.parse(mainItems[1]).data).toEqual({ task: "immediate-2" });
+    expect((await queue.getJob(mainItems[0])).data).toEqual({ task: "immediate-1" });
+    expect((await queue.getJob(mainItems[1])).data).toEqual({ task: "immediate-2" });
 
     const delayedItems = await redis.zrangebyscore("rq:delayed", "-inf", "+inf");
     expect(delayedItems.length).toBe(2);
@@ -1974,7 +2011,8 @@ describe("High-Throughput Batch Enqueuing (enqueueMany)", () => {
     expect(jobIds.length).toBe(4);
     expect(await redis.llen("rq:main")).toBe(4);
 
-    const items = (await redis.lrange("rq:main", 0, -1)).map((i) => JSON.parse(i).data);
+    const mainIds = await redis.lrange("rq:main", 0, -1);
+    const items = await Promise.all(mainIds.map(async (id) => (await queue.getJob(id)).data));
     expect(items[0]).toEqual({ mode: "wrapped" });
     expect(items[1]).toEqual({ mode: "unwrapped" });
     expect(items[2]).toBe("simple-string");

@@ -198,7 +198,8 @@ describe("Event Emitter Observability Hooks", () => {
       createdAt: Date.now()
     };
 
-    await redis.rpush("rq:active", JSON.stringify(crashedJob));
+    await queue.jobStateManager.saveJob(crashedJob, "active");
+    await redis.rpush("rq:active", crashedJob.id);
     await redis.zadd("rq:locks", Date.now() - 500, crashedJob.id);
 
     const stalledEvents = [];
@@ -239,7 +240,8 @@ describe("Event Emitter Observability Hooks", () => {
       createdAt: Date.now()
     };
 
-    await redis.rpush("rq:active", JSON.stringify(poisonPill));
+    await queue.jobStateManager.saveJob(poisonPill, "active");
+    await redis.rpush("rq:active", poisonPill.id);
     await redis.zadd("rq:locks", Date.now() - 500, poisonPill.id);
 
     const dlqEvents = [];

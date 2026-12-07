@@ -29,7 +29,7 @@ yarn add @mayurbhusare/resilient-queue
 pnpm add @mayurbhusare/resilient-queue
 ```
 
-The library has two runtime dependencies: [`ioredis`](https://www.npmjs.com/package/ioredis) and [`uuid`](https://www.npmjs.com/package/uuid).
+The library has a single runtime dependency: [`ioredis`](https://www.npmjs.com/package/ioredis) (using Node.js built-in `node:crypto` `randomUUID()` for UUID generation).
 
 ---
 
@@ -37,10 +37,10 @@ The library has two runtime dependencies: [`ioredis`](https://www.npmjs.com/pack
 
 Before writing code, consider the four primary Redis structures managed by the queue:
 
-1. **Main Queue (`rq:main`)**: A Redis List holding jobs waiting to be dequeued by workers.
-2. **Active Queue (`rq:active`)**: A Redis List holding jobs currently in-flight. Jobs are moved atomically from `rq:main` to `rq:active` via `BLMOVE` (or `BRPOPLPUSH`), ensuring no job is dropped on crash.
-3. **Delayed Set (`rq:delayed`)**: A Redis Sorted Set where retried jobs wait until their backoff period elapses.
-4. **Dead-Letter Queue (`rq:dlq`)**: A Redis List storing failed jobs that exceeded retry limits, threw a `FatalError`, or repeatedly crashed workers.
+1. **Main Queue (`rq:main`)**: A Redis List holding job IDs waiting to be dequeued by workers (full payloads and state live once in `rq:job:<id>`).
+2. **Active Queue (`rq:active`)**: A Redis List holding job IDs currently in-flight. IDs are moved atomically from `rq:main` to `rq:active` via `BLMOVE` (or `BRPOPLPUSH`), ensuring no job is dropped on crash.
+3. **Delayed Set (`rq:delayed`)**: A Redis Sorted Set where retried and scheduled job IDs wait until their execution timestamp elapses.
+4. **Dead-Letter Queue (`rq:dlq`)**: A Redis List storing failed job IDs that exceeded retry limits, threw a `FatalError`, or repeatedly crashed workers.
 
 ---
 

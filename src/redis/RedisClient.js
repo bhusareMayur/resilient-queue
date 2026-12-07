@@ -30,6 +30,32 @@ function isClusterInstance(obj) {
 }
 
 /**
+ * Checks whether a Redis key or prefix contains a valid Redis Cluster hash tag ({...}).
+ */
+function hasHashTag(keyPrefix) {
+  if (typeof keyPrefix !== "string" || keyPrefix.length < 3) {
+    return false;
+  }
+  const open = keyPrefix.indexOf("{");
+  if (open === -1) {
+    return false;
+  }
+  const close = keyPrefix.indexOf("}", open + 1);
+  return close > open + 1;
+}
+
+/**
+ * Wraps a keyPrefix in Redis Cluster hash-tag braces if it does not already contain one.
+ */
+function wrapHashTag(keyPrefix) {
+  const prefix = keyPrefix || "rq";
+  if (hasHashTag(prefix)) {
+    return prefix;
+  }
+  return `{${prefix}}`;
+}
+
+/**
  * Creates a duplicate connection from an existing client instance.
  * Ensures maxRetriesPerRequest is null for blocking commands.
  */
@@ -173,11 +199,17 @@ function resolveConfig(input) {
     "lockDuration",
     "maxStalledCount",
     "jobTimeout",
+    "timeoutGracePeriod",
     "backoff",
     "maxDelay",
     "strategy",
     "jitter",
-    "fn"
+    "fn",
+    "autoHashTag",
+    "pausePollInterval",
+    "maxDelayedPollInterval",
+    "removeOnComplete",
+    "removeOnFail"
   ];
   const keys = Object.keys(input);
   const onlyQueueKeys = keys.length > 0 && keys.every(k => queueKeys.includes(k));
@@ -214,6 +246,8 @@ class RedisClient {
 
     this.ownsProducer = false;
     this.ownsConsumer = false;
+    this.subscriber = null;
+    this.ownsSubscriber = false;
 
     switch (resolved.type) {
       case "url": {
@@ -342,7 +376,94 @@ class RedisClient {
       }
     }
 
+    this.isCluster =
+      isClusterInstance(this.producer) || isClusterInstance(this.consumer);
+
     this._attachEventHandlers();
+  }
+
+  /**
+   * Resolves keyPrefix for standalone or Redis Cluster deployments.
+   * When running against Redis Cluster without a hash tag in keyPrefix:
+   * - If autoHashTag !== false (default), automatically wraps as `{keyPrefix}`.
+   * - If autoHashTag === false, emits a warning about CROSSSLOT errors.
+   */
+  resolveKeyPrefix(keyPrefix = "rq", options = {}) {
+    const prefix = keyPrefix || "rq";
+    if (!this.isCluster) {
+      return prefix;
+    }
+
+    if (hasHashTag(prefix)) {
+      return prefix;
+    }
+
+    const autoHashTag = options.autoHashTag !== false;
+    if (autoHashTag) {
+      return wrapHashTag(prefix);
+    }
+
+    process.emitWarning(
+      `keyPrefix "${prefix}" does not contain a Redis Cluster hash tag (e.g. "{${prefix}}"). Multi-key Lua scripts and BLMOVE may fail with CROSSSLOT errors.`,
+      { code: "RESILIENT_QUEUE_CLUSTER_HASHTAG", type: "Warning" }
+    );
+    return prefix;
+  }
+
+  /**
+   * Creates or returns a dedicated Pub/Sub subscriber connection by duplicating
+   * the producer (or consumer) client. Returns null if the client does not
+   * support duplicate() (e.g. minimal test mocks).
+   */
+  createSubscriber() {
+    if (this.subscriber && this.subscriber.status !== "end") {
+      return this.subscriber;
+    }
+
+    const source =
+      this.producer && typeof this.producer.duplicate === "function"
+        ? this.producer
+        : this.consumer && typeof this.consumer.duplicate === "function"
+        ? this.consumer
+        : null;
+
+    if (!source) {
+      return null;
+    }
+
+    this.subscriber = duplicateClient(source);
+    this.ownsSubscriber = true;
+    if (this.subscriber && typeof this.subscriber.on === "function") {
+      this.subscriber.on("error", () => {});
+    }
+    return this.subscriber;
+  }
+
+  /**
+   * Gracefully closes the queue-owned Pub/Sub subscriber connection if present.
+   */
+  async closeSubscriber() {
+    if (!this.ownsSubscriber || !this.subscriber) {
+      this.subscriber = null;
+      this.ownsSubscriber = false;
+      return;
+    }
+
+    const sub = this.subscriber;
+    this.subscriber = null;
+    this.ownsSubscriber = false;
+
+    try {
+      if (typeof sub.quit === "function") {
+        await sub.quit();
+      } else if (typeof sub.disconnect === "function") {
+        sub.disconnect();
+      }
+    } catch {
+      if (typeof sub.disconnect === "function") {
+        sub.disconnect();
+      }
+    }
   }
 
   /**
@@ -405,8 +526,16 @@ class RedisClient {
       promises.push(closeConnection(this.consumer));
     }
 
+    if (this.ownsSubscriber && this.subscriber) {
+      promises.push(this.closeSubscriber());
+    }
+
     await Promise.all(promises);
   }
 }
+
+RedisClient.hasHashTag = hasHashTag;
+RedisClient.wrapHashTag = wrapHashTag;
+RedisClient.isClusterInstance = isClusterInstance;
 
 module.exports = RedisClient;

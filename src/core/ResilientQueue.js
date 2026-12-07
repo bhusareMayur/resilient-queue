@@ -1,13 +1,30 @@
 const { EventEmitter } = require("events");
-const { v4: uuidv4 } = require("uuid");
+const { randomUUID } = require("node:crypto");
 
 const RedisClient = require("../redis/RedisClient");
+const { registerCommands, execLua } = require("../redis/LuaScripts");
 const IdempotencyManager = require("../managers/IdempotencyManager");
 const DLQManager = require("../managers/DLQManager");
 const RetryManager = require("../managers/RetryManager");
 const StalledJobManager = require("../managers/StalledJobManager");
 const { JobTimeoutError } = require("../errors/Errors");
 const JobStateManager = require("../managers/JobStateManager");
+
+const ROLLBACK_PAUSED_JOB_SPEC = {
+  numberOfKeys: 2,
+  lua: `
+    local removed = redis.call('LREM', KEYS[1], 1, ARGV[1])
+    if removed > 0 then
+      redis.call('LPUSH', KEYS[2], ARGV[1])
+      return 1
+    end
+    return 0
+  `
+};
+
+const LUA_COMMANDS = {
+  rqRollbackPausedJob: ROLLBACK_PAUSED_JOB_SPEC
+};
 
 /**
  * Main queue class.
@@ -32,12 +49,16 @@ class ResilientQueue extends EventEmitter {
       backoff,
       strategy,
       jitter,
+      delays,
       fn,
       keyPrefix = "rq",
+      autoHashTag,
       stalledInterval = 15000,
       lockDuration = 30000,
       maxStalledCount = 1,
       jobTimeout = null,
+      timeoutGracePeriod,
+      maxDelayedPollInterval = 5000,
       removeOnComplete,
       removeOnFail
     } = options;
@@ -64,12 +85,33 @@ class ResilientQueue extends EventEmitter {
       }
     }
 
+    if (timeoutGracePeriod !== undefined && timeoutGracePeriod !== null) {
+      if (
+        typeof timeoutGracePeriod !== "number" ||
+        !Number.isFinite(timeoutGracePeriod) ||
+        timeoutGracePeriod < 0
+      ) {
+        throw new Error("timeoutGracePeriod must be a non-negative number");
+      }
+    }
+
+    if (maxDelayedPollInterval !== undefined && maxDelayedPollInterval !== null) {
+      if (
+        typeof maxDelayedPollInterval !== "number" ||
+        !Number.isFinite(maxDelayedPollInterval) ||
+        maxDelayedPollInterval <= 0
+      ) {
+        throw new Error("maxDelayedPollInterval must be a positive number");
+      }
+    }
+
     RetryManager.validateBackoffOptions({
       maxRetries,
       baseDelay,
       maxDelay,
       jitter,
       strategy,
+      delays,
       backoff,
       fn
     });
@@ -91,20 +133,22 @@ class ResilientQueue extends EventEmitter {
     this.removeOnFail = JobStateManager.normalizeRetentionPolicy(removeOnFail);
 
     this.jobTimeout = jobTimeout || null;
+    this.lockDuration = lockDuration;
+    this.timeoutGracePeriod =
+      timeoutGracePeriod !== undefined && timeoutGracePeriod !== null
+        ? timeoutGracePeriod
+        : Math.min(5000, this.lockDuration || 30000);
+    this.maxDelayedPollInterval = maxDelayedPollInterval;
+
     this.maxRetries = resolvedMaxRetries;
     this.baseDelay = resolvedBaseDelay;
     this.maxDelay = resolvedMaxDelay;
     this.backoff = backoff;
     this.strategy = strategy;
     this.jitter = jitter;
+    this.delays = delays;
     this.customJobBackoffFns = new Map();
-    this.lockDuration = lockDuration;
-    this.keyPrefix = keyPrefix;
-    this.mainQueueKey = `${keyPrefix}:main`;
-    this.delayedQueueKey = `${keyPrefix}:delayed`;
-    this.activeQueueKey = `${keyPrefix}:active`;
-    this.dlqKey = `${keyPrefix}:dlq`;
-    this.pausedKey = `${keyPrefix}:paused`;
+
     this._isLocallyPaused = false;
     this._resumeWaiters = new Set();
     this._pausePollInterval =
@@ -113,25 +157,49 @@ class ResilientQueue extends EventEmitter {
       options.pausePollInterval > 0
         ? options.pausePollInterval
         : 50;
+
     this.isRunning = false;
     this.isClosed = false;
     this.workerCount = 0;
     this.retryScheduler = null;
     this.retrySchedulerTask = null;
+    this._nextDelayedWakeAt = null;
+    this._pendingEarlyWakeAt = null;
+    this._promoteRetriesFn = null;
     this.stalledScheduler = null;
     this.stalledSchedulerTask = null;
     this.activeJobs = new Set();
     this.fetcherPromise = null;
     this.workers = [];
 
+    this._subscriber = null;
+    this._isPubSubActive = false;
+    this._controlMessageHandler = null;
+    this._controlReadyHandler = null;
+    this._controlSubscriberPromise = null;
+
     this.redisClientWrapper = new RedisClient(options);
 
     this.producer = this.redisClientWrapper.getProducer();
     this.consumer = this.redisClientWrapper.getConsumer();
 
+    registerCommands(this.producer, LUA_COMMANDS);
+
+    const effectiveKeyPrefix = this.redisClientWrapper.resolveKeyPrefix(keyPrefix, {
+      autoHashTag
+    });
+
+    this.keyPrefix = effectiveKeyPrefix;
+    this.mainQueueKey = `${effectiveKeyPrefix}:main`;
+    this.delayedQueueKey = `${effectiveKeyPrefix}:delayed`;
+    this.activeQueueKey = `${effectiveKeyPrefix}:active`;
+    this.dlqKey = `${effectiveKeyPrefix}:dlq`;
+    this.pausedKey = `${effectiveKeyPrefix}:paused`;
+    this.controlChannel = `${effectiveKeyPrefix}:control`;
+
     this.jobStateManager = new JobStateManager(
       this.producer,
-      keyPrefix,
+      effectiveKeyPrefix,
       {
         removeOnComplete: this.removeOnComplete,
         removeOnFail: this.removeOnFail
@@ -140,12 +208,15 @@ class ResilientQueue extends EventEmitter {
 
     this.idempotencyManager = new IdempotencyManager(
       this.producer,
-      keyPrefix
+      effectiveKeyPrefix,
+      {
+        jobStateManager: this.jobStateManager
+      }
     );
 
     this.dlqManager = new DLQManager(
       this.producer,
-      keyPrefix,
+      effectiveKeyPrefix,
       {
         jobStateManager: this.jobStateManager,
         onDLQ: (job, reason) => {
@@ -168,8 +239,12 @@ class ResilientQueue extends EventEmitter {
         backoff: options.backoff,
         strategy: options.strategy,
         jitter: options.jitter,
+        delays: options.delays,
         fn: options.fn,
-        keyPrefix,
+        keyPrefix: effectiveKeyPrefix,
+        onDelayedScheduled: (executeAt) => {
+          this._notifyDelayedScheduled(executeAt).catch(() => {});
+        },
         onRetrying: (job, error, attempt, delayMs) =>
           this._safeEmit("retrying", job, error, attempt, delayMs)
       }
@@ -179,13 +254,18 @@ class ResilientQueue extends EventEmitter {
       this.producer,
       {
         jobStateManager: this.jobStateManager,
-        keyPrefix,
+        keyPrefix: effectiveKeyPrefix,
         stalledInterval,
         lockDuration,
         maxStalledCount,
         maxRetries: resolvedMaxRetries,
         onStalled: (job) => this._safeEmit("stalled", job),
-        onDLQ: (job, reason) => this._safeEmit("dlq", job, reason)
+        onDLQ: (job, reason) => {
+          if (job && job.id) {
+            this.customJobBackoffFns.delete(job.id);
+          }
+          this._safeEmit("dlq", job, reason);
+        }
       }
     );
   }
@@ -219,6 +299,168 @@ class ResilientQueue extends EventEmitter {
   }
 
   /**
+   * Publishes a lightweight control message to the Pub/Sub control channel.
+   */
+  async _publishControl(message) {
+    if (!this.producer || typeof this.producer.publish !== "function") {
+      return;
+    }
+    try {
+      await this.producer.publish(this.controlChannel, message);
+    } catch {
+      // Pub/Sub notifications are best-effort hints; Redis keys remain authoritative
+    }
+  }
+
+  /**
+   * Handles incoming Pub/Sub messages on the control channel.
+   */
+  _handleControlMessage(message) {
+    if (message === "pause") {
+      if (!this._isLocallyPaused) {
+        this._isLocallyPaused = true;
+        this._safeEmit("paused");
+      }
+    } else if (message === "resume") {
+      if (this._isLocallyPaused) {
+        this._isLocallyPaused = false;
+        this._wakeResumeWaiters();
+        this._safeEmit("resumed");
+      }
+    } else if (typeof message === "string" && message.startsWith("delayed:")) {
+      const executeAt = Number(message.slice(8));
+      if (Number.isFinite(executeAt)) {
+        this._scheduleDelayedPromotionAt(executeAt);
+      }
+    }
+  }
+
+  /**
+   * Notifies local and distributed adaptive delayed schedulers when a delayed job
+   * or retry is scheduled.
+   */
+  async _notifyDelayedScheduled(executeAt) {
+    if (typeof executeAt !== "number" || !Number.isFinite(executeAt)) {
+      return;
+    }
+    if (this.isRunning) {
+      this._scheduleDelayedPromotionAt(executeAt);
+    }
+    await this._publishControl(`delayed:${executeAt}`);
+  }
+
+  /**
+   * Reschedules the adaptive delayed promotion timer earlier if a newly scheduled
+   * delayed item is due before the current wake-up timestamp.
+   */
+  _scheduleDelayedPromotionAt(executeAt) {
+    if (!this.isRunning || !this._promoteRetriesFn) {
+      return;
+    }
+
+    if (this.retrySchedulerTask) {
+      this._pendingEarlyWakeAt =
+        this._pendingEarlyWakeAt === null
+          ? executeAt
+          : Math.min(this._pendingEarlyWakeAt, executeAt);
+      return;
+    }
+
+    const now = Date.now();
+    const targetWakeAt = Math.max(now, executeAt);
+
+    if (
+      this._nextDelayedWakeAt === null ||
+      this._nextDelayedWakeAt === undefined ||
+      targetWakeAt < this._nextDelayedWakeAt
+    ) {
+      if (this.retryScheduler) {
+        clearTimeout(this.retryScheduler);
+        this.retryScheduler = null;
+      }
+
+      const delayMs = Math.max(0, targetWakeAt - now);
+      this._nextDelayedWakeAt = now + delayMs;
+      this.retryScheduler = setTimeout(this._promoteRetriesFn, delayMs);
+      if (this.retryScheduler.unref) {
+        this.retryScheduler.unref();
+      }
+    }
+  }
+
+  /**
+   * Starts the dedicated Pub/Sub subscriber for pause/resume and delayed wakeups,
+   * and performs an initial pause state sync.
+   */
+  async _startControlSubscriber() {
+    if (!this.isRunning || this.isClosed) {
+      return;
+    }
+
+    const sub = this.redisClientWrapper.createSubscriber();
+    if (sub && typeof sub.subscribe === "function") {
+      this._subscriber = sub;
+      let initialSubscribeDone = false;
+
+      this._controlMessageHandler = (channel, message) => {
+        if (channel !== this.controlChannel) return;
+        this._handleControlMessage(message);
+      };
+
+      this._controlReadyHandler = () => {
+        if (!initialSubscribeDone || !this.isRunning || this.isClosed) {
+          return;
+        }
+        this.isPaused().catch(() => {});
+        this._scheduleDelayedPromotionAt(Date.now());
+      };
+
+      sub.on("message", this._controlMessageHandler);
+      sub.on("ready", this._controlReadyHandler);
+
+      try {
+        await sub.subscribe(this.controlChannel);
+        initialSubscribeDone = true;
+        this._isPubSubActive = true;
+      } catch {
+        this._isPubSubActive = false;
+      }
+    } else {
+      this._isPubSubActive = false;
+    }
+
+    await this.isPaused();
+  }
+
+  /**
+   * Stops and closes the Pub/Sub control subscriber connection.
+   */
+  async _stopControlSubscriber() {
+    this._isPubSubActive = false;
+    const sub = this._subscriber;
+    this._subscriber = null;
+
+    if (sub) {
+      if (this._controlMessageHandler && typeof sub.removeListener === "function") {
+        sub.removeListener("message", this._controlMessageHandler);
+      }
+      if (this._controlReadyHandler && typeof sub.removeListener === "function") {
+        sub.removeListener("ready", this._controlReadyHandler);
+      }
+      this._controlMessageHandler = null;
+      this._controlReadyHandler = null;
+
+      try {
+        if (typeof sub.unsubscribe === "function" && sub.status !== "end") {
+          await sub.unsubscribe(this.controlChannel).catch(() => {});
+        }
+      } catch {}
+    }
+
+    await this.redisClientWrapper.closeSubscriber();
+  }
+
+  /**
    * Validates options and creates the job descriptor.
    */
   _prepareJob(data, options = {}) {
@@ -233,6 +475,7 @@ class ResilientQueue extends EventEmitter {
       maxDelay,
       strategy,
       jitter,
+      delays,
       backoff,
       fn,
       removeOnComplete,
@@ -257,6 +500,7 @@ class ResilientQueue extends EventEmitter {
       maxDelay,
       strategy,
       jitter,
+      delays,
       backoff,
       fn
     });
@@ -302,7 +546,7 @@ class ResilientQueue extends EventEmitter {
     }
 
     const job = {
-      id: uuidv4(),
+      id: randomUUID(),
       data,
       attempt: 0,
       stalledCount: 0,
@@ -343,15 +587,19 @@ class ResilientQueue extends EventEmitter {
       job.jitter = jitter;
     }
 
+    if (delays !== undefined && delays !== null) {
+      job.backoff = { ...(job.backoff || {}), delays };
+    }
+
     if (backoff !== undefined && backoff !== null) {
       if (typeof backoff === "function") {
-        job.backoff = { strategy: "custom" };
+        job.backoff = { ...(job.backoff || {}), strategy: "custom" };
         this.customJobBackoffFns.set(job.id, backoff);
       } else if (typeof backoff === "string") {
-        job.backoff = { strategy: backoff };
+        job.backoff = { ...(job.backoff || {}), strategy: backoff };
       } else if (typeof backoff === "object") {
         const { fn: customFn, ...serializableBackoff } = backoff;
-        job.backoff = { ...serializableBackoff };
+        job.backoff = { ...(job.backoff || {}), ...serializableBackoff };
         if (typeof customFn === "function") {
           this.customJobBackoffFns.set(job.id, customFn);
         }
@@ -382,23 +630,21 @@ class ResilientQueue extends EventEmitter {
   }
 
   /**
-   * Enqueue a new job.
+   * Enqueue a new job atomically in a single Redis round-trip.
    */
   async enqueue(data, options = {}) {
     const { job, isDelayed, executeAt, idempotencyKey, ttlSeconds } =
       this._prepareJob(data, options);
 
-    const initialJobState = isDelayed ? "delayed" : "waiting";
-
     if (isDelayed) {
-      await this.jobStateManager.saveJob(job, initialJobState, options);
       if (!idempotencyKey) {
-        await this.producer.zadd(
+        await this.idempotencyManager.enqueueDelayed(
           this.delayedQueueKey,
+          job,
           executeAt,
-          JSON.stringify(job)
+          options
         );
-
+        await this._notifyDelayedScheduled(executeAt);
         return job.id;
       }
 
@@ -407,23 +653,21 @@ class ResilientQueue extends EventEmitter {
         idempotencyKey,
         job,
         executeAt,
-        ttlSeconds
+        ttlSeconds,
+        options
       );
 
       if (finalJobId !== job.id) {
-        await this.jobStateManager.cleanupJob(job.id);
+        this.customJobBackoffFns.delete(job.id);
+      } else {
+        await this._notifyDelayedScheduled(executeAt);
       }
 
       return finalJobId;
     }
 
-    await this.jobStateManager.saveJob(job, initialJobState, options);
     if (!idempotencyKey) {
-      await this.producer.rpush(
-        this.mainQueueKey,
-        JSON.stringify(job)
-      );
-
+      await this.idempotencyManager.enqueue(this.mainQueueKey, job, options);
       return job.id;
     }
 
@@ -431,18 +675,19 @@ class ResilientQueue extends EventEmitter {
       this.mainQueueKey,
       idempotencyKey,
       job,
-      ttlSeconds
+      ttlSeconds,
+      options
     );
 
     if (finalJobId !== job.id) {
-      await this.jobStateManager.cleanupJob(job.id);
+      this.customJobBackoffFns.delete(job.id);
     }
 
     return finalJobId;
   }
 
   /**
-   * High-throughput batch enqueuing using an ioredis pipeline.
+   * High-throughput batch enqueuing using an ioredis pipeline of atomic single-command enqueues.
    */
   async enqueueMany(jobs, defaultOptions = {}) {
     if (!Array.isArray(jobs)) {
@@ -487,14 +732,16 @@ class ResilientQueue extends EventEmitter {
 
     for (const item of prepared) {
       const { job, isDelayed, executeAt, idempotencyKey, ttlSeconds } = item;
-      const serialized = JSON.stringify(job);
-      const initialJobState = isDelayed ? "delayed" : "waiting";
-
-      this.jobStateManager.appendSaveJob(pipeline, job, initialJobState, item);
 
       if (isDelayed) {
         if (!idempotencyKey) {
-          pipeline.zadd(this.delayedQueueKey, executeAt, serialized);
+          this.idempotencyManager.appendEnqueueDelayed(
+            pipeline,
+            this.delayedQueueKey,
+            job,
+            executeAt,
+            item
+          );
         } else {
           this.idempotencyManager.appendRegisterAndEnqueueDelayed(
             pipeline,
@@ -502,19 +749,26 @@ class ResilientQueue extends EventEmitter {
             idempotencyKey,
             job,
             executeAt,
-            ttlSeconds
+            ttlSeconds,
+            item
           );
         }
       } else {
         if (!idempotencyKey) {
-          pipeline.rpush(this.mainQueueKey, serialized);
+          this.idempotencyManager.appendEnqueue(
+            pipeline,
+            this.mainQueueKey,
+            job,
+            item
+          );
         } else {
           this.idempotencyManager.appendRegisterAndEnqueue(
             pipeline,
             this.mainQueueKey,
             idempotencyKey,
             job,
-            ttlSeconds
+            ttlSeconds,
+            item
           );
         }
       }
@@ -527,27 +781,30 @@ class ResilientQueue extends EventEmitter {
     }
 
     const jobIds = [];
-    for (let i = 0; i < prepared.length; i++) {
-      const [hsetErr] = results[i * 2];
-      if (hsetErr) {
-        throw hsetErr;
-      }
+    let earliestDelayedAt = null;
 
-      const [enqErr, enqRes] = results[i * 2 + 1];
+    for (let i = 0; i < prepared.length; i++) {
+      const [enqErr, enqRes] = results[i];
       if (enqErr) {
         throw enqErr;
       }
 
       const item = prepared[i];
-      if (item.idempotencyKey) {
-        const finalId = enqRes || item.job.id;
-        if (finalId !== item.job.id) {
-          this.jobStateManager.cleanupJob(item.job.id).catch(() => {});
+      const finalId = item.idempotencyKey ? enqRes || item.job.id : item.job.id;
+
+      if (item.idempotencyKey && finalId !== item.job.id) {
+        this.customJobBackoffFns.delete(item.job.id);
+      } else if (item.isDelayed && item.executeAt !== null) {
+        if (earliestDelayedAt === null || item.executeAt < earliestDelayedAt) {
+          earliestDelayedAt = item.executeAt;
         }
-        jobIds.push(finalId);
-      } else {
-        jobIds.push(item.job.id);
       }
+
+      jobIds.push(finalId);
+    }
+
+    if (earliestDelayedAt !== null) {
+      await this._notifyDelayedScheduled(earliestDelayedAt);
     }
 
     return jobIds;
@@ -561,7 +818,7 @@ class ResilientQueue extends EventEmitter {
       throw new Error("A handler function must be provided to process()");
     }
 
-    const { concurrency = 1, jobTimeout = null } = options;
+    const { concurrency = 1, jobTimeout = null, timeoutGracePeriod } = options;
 
     if (!Number.isInteger(concurrency) || concurrency < 1) {
       throw new Error("Concurrency must be a positive integer");
@@ -570,6 +827,16 @@ class ResilientQueue extends EventEmitter {
     if (jobTimeout !== undefined && jobTimeout !== null) {
       if (typeof jobTimeout !== "number" || !Number.isFinite(jobTimeout) || jobTimeout <= 0) {
         throw new Error("jobTimeout must be a positive number");
+      }
+    }
+
+    if (timeoutGracePeriod !== undefined && timeoutGracePeriod !== null) {
+      if (
+        typeof timeoutGracePeriod !== "number" ||
+        !Number.isFinite(timeoutGracePeriod) ||
+        timeoutGracePeriod < 0
+      ) {
+        throw new Error("timeoutGracePeriod must be a non-negative number");
       }
     }
 
@@ -583,20 +850,63 @@ class ResilientQueue extends EventEmitter {
     this.workerCount = concurrency;
     this.activeJobs = new Set();
 
-    // Recover persisted retries without overlapping scheduler calls.
+    // Start Pub/Sub control subscriber and sync initial pause state
+    this._controlSubscriberPromise = this._startControlSubscriber();
+
+    // Adaptive delayed retry promotion scheduler
     if (this.retryScheduler) {
       clearTimeout(this.retryScheduler);
       this.retryScheduler = null;
     }
+
+    const scheduleNextDelayedCheck = (nextExecuteAt) => {
+      if (!this.isRunning) {
+        return;
+      }
+      if (this.retryScheduler) {
+        clearTimeout(this.retryScheduler);
+        this.retryScheduler = null;
+      }
+
+      const maxPoll = this._isPubSubActive
+        ? this.maxDelayedPollInterval
+        : Math.min(100, this.maxDelayedPollInterval);
+
+      let effectiveNext = nextExecuteAt;
+      if (this._pendingEarlyWakeAt !== null) {
+        effectiveNext =
+          effectiveNext === null || effectiveNext === undefined
+            ? this._pendingEarlyWakeAt
+            : Math.min(effectiveNext, this._pendingEarlyWakeAt);
+        this._pendingEarlyWakeAt = null;
+      }
+
+      let delayMs;
+      if (effectiveNext === null || effectiveNext === undefined) {
+        delayMs = maxPoll;
+      } else {
+        delayMs = Math.max(0, Math.min(effectiveNext - Date.now(), maxPoll));
+      }
+
+      this._nextDelayedWakeAt = Date.now() + delayMs;
+      this.retryScheduler = setTimeout(promoteRetries, delayMs);
+      if (this.retryScheduler.unref) {
+        this.retryScheduler.unref();
+      }
+    };
 
     const promoteRetries = async () => {
       if (!this.isRunning) {
         return;
       }
 
+      let nextExecuteAt = null;
       this.retrySchedulerTask = (async () => {
         try {
-          await this.retryManager.promoteDueRetries();
+          await this._controlSubscriberPromise;
+          if (!this.isRunning) return;
+          const meta = await this.retryManager.promoteDueRetriesWithMeta();
+          nextExecuteAt = meta.nextExecuteAt;
         } catch (error) {
           if (this.isRunning) {
             console.error("Retry scheduler encountered an error:", error);
@@ -608,14 +918,13 @@ class ResilientQueue extends EventEmitter {
         await this.retrySchedulerTask;
       } finally {
         this.retrySchedulerTask = null;
-
         if (this.isRunning) {
-          this.retryScheduler = setTimeout(promoteRetries, 100);
+          scheduleNextDelayedCheck(nextExecuteAt);
         }
       }
     };
 
-    // Recover due jobs immediately.
+    this._promoteRetriesFn = promoteRetries;
     this.retryScheduler = setTimeout(promoteRetries, 0);
 
     // Stalled jobs recovery scheduler
@@ -649,11 +958,13 @@ class ResilientQueue extends EventEmitter {
             promoteStalled,
             this.stalledJobManager.stalledInterval
           );
+          if (this.stalledScheduler.unref) {
+            this.stalledScheduler.unref();
+          }
         }
       }
     };
 
-    // Check stalled jobs immediately on startup to recover any crashed worker jobs.
     this.stalledScheduler = setTimeout(promoteStalled, 0);
 
     const executeJob = async (job, abortController) => {
@@ -682,6 +993,9 @@ class ResilientQueue extends EventEmitter {
         options.jobTimeout ??
         this.jobTimeout ??
         null;
+
+      const gracePeriodMs =
+        options.timeoutGracePeriod ?? this.timeoutGracePeriod;
 
       let completedEmitted = false;
       let failedEmitted = false;
@@ -770,15 +1084,26 @@ class ResilientQueue extends EventEmitter {
           this._safeEmit("failed", job, error);
         }
 
-        if (timedOut) {
-          // Safe wait for late handler settlement bounded by lock duration
-          // before scheduling retry or releasing lock, preventing concurrent
-          // execution with retried job instances and premature lock expiration.
-          const maxWaitMs = this.lockDuration || 30000;
-          await Promise.race([
-            handlerPromise,
-            new Promise((resolve) => setTimeout(resolve, maxWaitMs))
-          ]).catch(() => {});
+        if (timedOut && gracePeriodMs > 0) {
+          // Wait briefly (bounded by timeoutGracePeriod) for cooperative handler cleanup
+          // before releasing the concurrency slot and scheduling retry/DLQ.
+          let graceTimer = null;
+          try {
+            await Promise.race([
+              handlerPromise,
+              new Promise((resolve) => {
+                graceTimer = setTimeout(resolve, gracePeriodMs);
+                if (graceTimer.unref) {
+                  graceTimer.unref();
+                }
+              })
+            ]).catch(() => {});
+          } finally {
+            if (graceTimer) {
+              clearTimeout(graceTimer);
+              graceTimer = null;
+            }
+          }
         }
 
         if (!job.isLeaseLost) {
@@ -794,7 +1119,70 @@ class ResilientQueue extends EventEmitter {
       }
     };
 
+    const hydrateDequeuedJob = async (dequeuedEntry) => {
+      const trimmed = typeof dequeuedEntry === "string" ? dequeuedEntry.trimStart() : "";
+      if (trimmed.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(dequeuedEntry);
+          if (parsed && typeof parsed === "object" && parsed.id) {
+            const meta = await this.stalledJobManager.getStalledMetadata(parsed.id);
+            if (meta) {
+              parsed.stalledCount = meta.stalledCount;
+              parsed.lastStalledAt = meta.lastStalledAt;
+              if (meta.attempt !== undefined) {
+                parsed.attempt = meta.attempt;
+              }
+            } else {
+              parsed.stalledCount = parsed.stalledCount || 0;
+            }
+            return parsed;
+          }
+        } catch {
+          return null;
+        }
+      }
+
+      const jobId = String(dequeuedEntry);
+      const pipeline = this.producer.pipeline();
+      pipeline.hgetall(this.jobStateManager.jobKey(jobId));
+      pipeline.hget(this.stalledJobManager.stalledMetaKey, jobId);
+
+      const results = await pipeline.exec();
+      if (!results) return null;
+
+      const [hashErr, rawHash] = results[0] || [];
+      const [metaErr, rawMeta] = results[1] || [];
+
+      if (hashErr || !rawHash || Object.keys(rawHash).length === 0 || !rawHash.id) {
+        return null;
+      }
+
+      const job = this.jobStateManager.deserializeJobHash(rawHash);
+      if (!job) return null;
+
+      if (!metaErr && rawMeta) {
+        try {
+          const meta = JSON.parse(rawMeta);
+          if (meta) {
+            job.stalledCount = meta.stalledCount;
+            job.lastStalledAt = meta.lastStalledAt;
+            if (meta.attempt !== undefined) {
+              job.attempt = meta.attempt;
+            }
+          }
+        } catch {
+          // ignore malformed metadata
+        }
+      } else {
+        job.stalledCount = job.stalledCount || 0;
+      }
+
+      return job;
+    };
+
     const runFetcher = async () => {
+      await this._controlSubscriberPromise;
+
       while (this.isRunning) {
         // Wait if in-memory concurrency limit is reached
         if (this.activeJobs.size >= concurrency) {
@@ -802,38 +1190,32 @@ class ResilientQueue extends EventEmitter {
           continue;
         }
 
-        if (await this.isPaused()) {
+        // In-memory pause check updated via Pub/Sub (zero Redis round-trips)
+        if (this._isLocallyPaused) {
           await this._waitForResume();
           continue;
         }
 
         try {
           // Timeout = 1 second for graceful shutdown.
-          // Atomically moves job from rq:main to rq:active
-          const rawJob = await this.stalledJobManager.dequeue(
+          // Atomically moves job ID from rq:main to rq:active
+          const dequeuedEntry = await this.stalledJobManager.dequeue(
             this.consumer,
             1
           );
 
-          if (!rawJob) {
+          if (!dequeuedEntry) {
             continue;
           }
 
-          if (await this.isPaused()) {
+          if (this._isLocallyPaused) {
             try {
-              await this.producer.eval(
-                `
-                local removed = redis.call('LREM', KEYS[1], 1, ARGV[1])
-                if removed > 0 then
-                  redis.call('LPUSH', KEYS[2], ARGV[1])
-                  return 1
-                end
-                return 0
-                `,
-                2,
-                this.activeQueueKey,
-                this.mainQueueKey,
-                rawJob
+              await execLua(
+                this.producer,
+                "rqRollbackPausedJob",
+                ROLLBACK_PAUSED_JOB_SPEC,
+                [this.activeQueueKey, this.mainQueueKey],
+                [dequeuedEntry]
               );
             } catch (err) {
               this._safeEmit("error", err);
@@ -842,30 +1224,14 @@ class ResilientQueue extends EventEmitter {
             continue;
           }
 
-          let job;
-
-          try {
-            job = JSON.parse(rawJob);
-          } catch (error) {
-            // Remove malformed raw job from active queue to prevent queue clogging.
-            await this.stalledJobManager.removeFromActive(rawJob);
+          const job = await hydrateDequeuedJob(dequeuedEntry);
+          if (!job) {
+            await this.stalledJobManager.removeFromActive(dequeuedEntry);
             continue;
           }
 
-          // Attach recovery metadata stored outside the raw payload
-          const meta = await this.stalledJobManager.getStalledMetadata(job.id);
-          if (meta) {
-            job.stalledCount = meta.stalledCount;
-            job.lastStalledAt = meta.lastStalledAt;
-            if (meta.attempt !== undefined) {
-              job.attempt = meta.attempt;
-            }
-          } else {
-            job.stalledCount = job.stalledCount || 0;
-          }
-
           // Generate per-dequeue fencing token
-          const lockToken = uuidv4();
+          const lockToken = randomUUID();
           job.lockToken = lockToken;
 
           // Surface lease loss to the handler using AbortController and flags
@@ -873,14 +1239,27 @@ class ResilientQueue extends EventEmitter {
           job.signal = abortController.signal;
           job.isLeaseLost = false;
 
-          // Acquire lock with fencing token
-          await this.stalledJobManager.acquireLock(job.id, lockToken);
+          // Acquire lock with fencing token and transition job to 'active' in a single pipeline
+          const startedAt = Date.now();
+          const jobKey = this.jobStateManager.jobKey(job.id);
+          const initPipeline = this.producer.pipeline();
+          initPipeline.hset(this.stalledJobManager.tokensKey, job.id, lockToken);
+          initPipeline.zadd(
+            this.stalledJobManager.locksKey,
+            startedAt + this.stalledJobManager.lockDuration,
+            job.id
+          );
+          initPipeline.hset(jobKey, {
+            state: "active",
+            startedAt: String(startedAt),
+            attempt: String(job.attempt)
+          });
+          initPipeline.persist(jobKey);
+          await initPipeline.exec();
 
-          // Transition job to 'active'
-          await this.jobStateManager.transitionToActive(job.id, job.attempt);
           job.state = "active";
           job.progress = job.progress !== undefined ? job.progress : 0;
-          job.startedAt = Date.now();
+          job.startedAt = startedAt;
 
           // Attach asynchronous updateProgress method
           job.updateProgress = async (progress) => {
@@ -917,7 +1296,7 @@ class ResilientQueue extends EventEmitter {
               }
             } finally {
               try {
-                await this.stalledJobManager.releaseLock(rawJob, job.id, lockToken);
+                await this.stalledJobManager.releaseLock(dequeuedEntry, job.id, lockToken);
               } catch (cleanupError) {
                 if (this.isRunning) {
                   console.error("Failed to release stalled job lock:", cleanupError);
@@ -929,7 +1308,6 @@ class ResilientQueue extends EventEmitter {
 
           this.activeJobs.add(jobPromise);
         } catch (error) {
-          // Keep the fetcher alive if a queue operation fails.
           if (this.isRunning) {
             console.error("Worker encountered an error:", error);
           }
@@ -939,6 +1317,8 @@ class ResilientQueue extends EventEmitter {
 
     this.fetcherPromise = runFetcher();
     this.workers = [this.fetcherPromise];
+
+    await this._controlSubscriberPromise;
   }
 
   /**
@@ -946,6 +1326,9 @@ class ResilientQueue extends EventEmitter {
    */
   async stop() {
     this.isRunning = false;
+    this._promoteRetriesFn = null;
+    this._nextDelayedWakeAt = null;
+    this._pendingEarlyWakeAt = null;
     this._wakeResumeWaiters();
 
     if (this.retryScheduler) {
@@ -956,6 +1339,11 @@ class ResilientQueue extends EventEmitter {
     if (this.stalledScheduler) {
       clearTimeout(this.stalledScheduler);
       this.stalledScheduler = null;
+    }
+
+    if (this._controlSubscriberPromise) {
+      await this._controlSubscriberPromise.catch(() => {});
+      this._controlSubscriberPromise = null;
     }
 
     const schedulerTask = this.retrySchedulerTask;
@@ -976,6 +1364,8 @@ class ResilientQueue extends EventEmitter {
     if (this.activeJobs && this.activeJobs.size > 0) {
       await Promise.all(Array.from(this.activeJobs));
     }
+
+    await this._stopControlSubscriber();
 
     if (this.stalledJobManager) {
       this.stalledJobManager.stopAllHeartbeats();
@@ -1063,17 +1453,30 @@ class ResilientQueue extends EventEmitter {
   }
 
   /**
-   * Removes a specific failed job from DLQ.
+   * Removes a specific failed job from DLQ and cleans up in-memory custom backoff state.
    */
   async removeDLQJob(jobId) {
-    return await this.dlqManager.removeDLQJob(jobId);
+    const removed = await this.dlqManager.removeDLQJob(jobId);
+    if (removed && jobId) {
+      this.customJobBackoffFns.delete(String(jobId));
+    }
+    return removed;
   }
 
   /**
-   * Purges all jobs from DLQ and cleans associated metadata.
+   * Purges all jobs from DLQ, cleans associated metadata, and cleans up in-memory custom backoff state.
    */
   async purgeDLQ() {
-    return await this.dlqManager.purgeDLQ();
+    const entries = await this.producer.lrange(this.dlqKey, 0, -1).catch(() => []);
+    const purged = await this.dlqManager.purgeDLQ();
+    if (Array.isArray(entries)) {
+      for (const entry of entries) {
+        if (entry) {
+          this.customJobBackoffFns.delete(String(entry));
+        }
+      }
+    }
+    return purged;
   }
 
   /**
@@ -1085,9 +1488,11 @@ class ResilientQueue extends EventEmitter {
 
   /**
    * Waits until the queue is resumed or shut down.
+   * Uses instant Pub/Sub wakeups when connected, falling back to pausePollInterval
+   * only when Pub/Sub is unavailable.
    */
   _waitForResume() {
-    if (!this.isRunning || this.isClosed) {
+    if (!this.isRunning || this.isClosed || !this._isLocallyPaused) {
       return Promise.resolve();
     }
 
@@ -1105,12 +1510,14 @@ class ResilientQueue extends EventEmitter {
 
       this._resumeWaiters.add(cleanupAndResolve);
 
-      timer = setTimeout(() => {
-        cleanupAndResolve();
-      }, this._pausePollInterval);
+      if (!this._isPubSubActive) {
+        timer = setTimeout(() => {
+          cleanupAndResolve();
+        }, this._pausePollInterval);
 
-      if (timer && timer.unref) {
-        timer.unref();
+        if (timer && timer.unref) {
+          timer.unref();
+        }
       }
     });
   }
@@ -1181,7 +1588,7 @@ class ResilientQueue extends EventEmitter {
   /**
    * Pauses queue job consumption.
    * Active jobs continue executing until finished, but no new jobs are dequeued.
-   * Idempotent and coordinates across distributed workers using Redis.
+   * Idempotent and coordinates across distributed workers using Redis + Pub/Sub.
    */
   async pause() {
     if (this.isClosed) {
@@ -1193,6 +1600,7 @@ class ResilientQueue extends EventEmitter {
 
     try {
       await this.producer.set(this.pausedKey, "1");
+      await this._publishControl("pause");
       if (!wasPaused) {
         this._safeEmit("paused");
       }
@@ -1205,7 +1613,7 @@ class ResilientQueue extends EventEmitter {
   /**
    * Resumes queue job consumption.
    * Dequeuing resumes promptly locally and across distributed workers.
-   * Idempotent and coordinates across distributed workers using Redis.
+   * Idempotent and coordinates across distributed workers using Redis + Pub/Sub.
    */
   async resume() {
     if (this.isClosed) {
@@ -1218,6 +1626,7 @@ class ResilientQueue extends EventEmitter {
     try {
       const deleted = await this.producer.del(this.pausedKey);
       this._wakeResumeWaiters();
+      await this._publishControl("resume");
       if (wasPaused || deleted > 0) {
         this._safeEmit("resumed");
       }
@@ -1258,11 +1667,10 @@ class ResilientQueue extends EventEmitter {
       }
 
       return redisPaused;
-    } catch (err) {
+    } catch {
       return this._isLocallyPaused;
     }
   }
 }
 
 module.exports = ResilientQueue;
- 

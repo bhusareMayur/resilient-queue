@@ -1,3 +1,5 @@
+const { registerCommands, execLua } = require("../redis/LuaScripts");
+
 /**
  * Validates and normalizes retention policy configuration.
  */
@@ -67,59 +69,108 @@ function serializeHashFields(fields) {
   return result;
 }
 
-const RETENTION_LUA = `
-  local zsetKey = KEYS[1]
-  local jobKey = KEYS[2]
-  local jobId = ARGV[1]
-  local now = tonumber(ARGV[2])
-  local removeImmediately = ARGV[3] == '1'
-  local maxAgeMs = tonumber(ARGV[4]) or 0
-  local maxCount = tonumber(ARGV[5]) or -1
-  local prefix = ARGV[6]
+function sanitizeSerializableBackoff(backoff) {
+  if (!backoff || typeof backoff !== "object" || Array.isArray(backoff)) {
+    return undefined;
+  }
+  const { fn: _fn, ...rest } = backoff;
+  return Object.keys(rest).length > 0 ? rest : undefined;
+}
 
-  if removeImmediately then
-    redis.call('DEL', jobKey)
-    redis.call('ZREM', zsetKey, jobId)
-    return 1
-  end
-
-  redis.call('ZADD', zsetKey, now, jobId)
-
-  if maxAgeMs > 0 then
-    local ttlSec = math.ceil(maxAgeMs / 1000)
-    if ttlSec > 0 then
-      redis.call('EXPIRE', jobKey, ttlSec)
+const UPDATE_PROGRESS_SPEC = {
+  numberOfKeys: 1,
+  lua: `
+    if redis.call('EXISTS', KEYS[1]) == 1 then
+      redis.call('HSET', KEYS[1], 'progress', ARGV[1])
+      return 1
+    else
+      return 0
     end
-    local cutoff = now - maxAgeMs
-    local expired = redis.call('ZRANGEBYSCORE', zsetKey, '-inf', cutoff)
-    for _, id in ipairs(expired) do
-      local oldJobKey = prefix .. ':job:' .. id
+  `
+};
+
+// Records job in retention ZSET and returns candidate IDs eligible for pruning.
+// Actual pruning runs via PRUNE_JOBS_SPEC with every candidate jobKey declared in KEYS.
+const APPLY_RETENTION_SPEC = {
+  numberOfKeys: 2,
+  lua: `
+    local zsetKey = KEYS[1]
+    local jobKey = KEYS[2]
+    local jobId = ARGV[1]
+    local now = tonumber(ARGV[2])
+    local removeImmediately = ARGV[3] == '1'
+    local maxAgeMs = tonumber(ARGV[4]) or 0
+    local maxCount = tonumber(ARGV[5]) or -1
+
+    if removeImmediately then
+      redis.call('DEL', jobKey)
+      redis.call('ZREM', zsetKey, jobId)
+      return {}
+    end
+
+    redis.call('ZADD', zsetKey, now, jobId)
+
+    local candidates = {}
+    local seen = {}
+
+    if maxAgeMs > 0 then
+      local ttlSec = math.ceil(maxAgeMs / 1000)
+      if ttlSec > 0 then
+        redis.call('EXPIRE', jobKey, ttlSec)
+      end
+      local cutoff = now - maxAgeMs
+      local expired = redis.call('ZRANGEBYSCORE', zsetKey, '-inf', cutoff)
+      for _, id in ipairs(expired) do
+        if not seen[id] then
+          seen[id] = true
+          table.insert(candidates, id)
+        end
+      end
+    end
+
+    if maxCount >= 0 then
+      local total = redis.call('ZCARD', zsetKey)
+      if total > maxCount then
+        local excess = total - maxCount
+        local oldIds = redis.call('ZRANGE', zsetKey, 0, excess - 1)
+        for _, id in ipairs(oldIds) do
+          if not seen[id] then
+            seen[id] = true
+            table.insert(candidates, id)
+          end
+        end
+      end
+    end
+
+    return candidates
+  `
+};
+
+const PRUNE_JOBS_SPEC = {
+  lua: `
+    local zsetKey = KEYS[1]
+    local pruned = 0
+    for i = 1, #ARGV do
+      local id = ARGV[i]
+      local oldJobKey = KEYS[1 + i]
       local st = redis.call('HGET', oldJobKey, 'state')
       if not st or st == 'completed' or st == 'failed' then
         redis.call('DEL', oldJobKey)
+        pruned = pruned + 1
       end
       redis.call('ZREM', zsetKey, id)
     end
-  end
+    return pruned
+  `
+};
 
-  if maxCount >= 0 then
-    local total = redis.call('ZCARD', zsetKey)
-    if total > maxCount then
-      local excess = total - maxCount
-      local oldIds = redis.call('ZRANGE', zsetKey, 0, excess - 1)
-      for _, id in ipairs(oldIds) do
-        local oldJobKey = prefix .. ':job:' .. id
-        local st = redis.call('HGET', oldJobKey, 'state')
-        if not st or st == 'completed' or st == 'failed' then
-          redis.call('DEL', oldJobKey)
-        end
-        redis.call('ZREM', zsetKey, id)
-      end
-    end
-  end
+const LUA_COMMANDS = {
+  rqUpdateProgress: UPDATE_PROGRESS_SPEC,
+  rqApplyRetention: APPLY_RETENTION_SPEC,
+  rqPruneJobs: PRUNE_JOBS_SPEC
+};
 
-  return 0
-`;
+const PRUNE_BATCH_SIZE = 500;
 
 /**
  * Manages persistent job state hashes and retention policies in Redis.
@@ -137,6 +188,8 @@ class JobStateManager {
 
     this.defaultRemoveOnComplete = normalizeRetentionPolicy(options.removeOnComplete);
     this.defaultRemoveOnFail = normalizeRetentionPolicy(options.removeOnFail);
+
+    registerCommands(this.redis, LUA_COMMANDS);
   }
 
   jobKey(jobId) {
@@ -157,17 +210,15 @@ class JobStateManager {
   }
 
   /**
-   * Persists initial job metadata into Redis hash.
+   * Builds a flat serialized Redis hash object for a job descriptor.
    */
-  async saveJob(job, state = "waiting", options = {}) {
-    if (!job || !job.id) return;
+  buildJobHash(job, state = "waiting", options = {}) {
     const opts = options || {};
-    const jobKey = this.jobKey(job.id);
     const fields = {
       id: job.id,
       state,
       data: job.data !== undefined ? safeStringify(job.data) : undefined,
-      progress: 0,
+      progress: job.progress ?? 0,
       attempt: job.attempt ?? 0,
       stalledCount: job.stalledCount ?? 0,
       createdAt: job.createdAt || Date.now(),
@@ -175,7 +226,13 @@ class JobStateManager {
       runAt: job.runAt,
       idempotencyKey: job.idempotencyKey,
       ttlSeconds: job.ttlSeconds,
-      jobTimeout: job.jobTimeout
+      jobTimeout: job.jobTimeout,
+      maxRetries: job.maxRetries,
+      baseDelay: job.baseDelay,
+      maxDelay: job.maxDelay,
+      strategy: job.strategy,
+      jitter: job.jitter,
+      backoff: sanitizeSerializableBackoff(job.backoff)
     };
 
     const removeOnComplete =
@@ -200,8 +257,121 @@ class JobStateManager {
       fields.removeOnFail = removeOnFail;
     }
 
-    const serialized = serializeHashFields(fields);
-    await this.redis.hset(jobKey, serialized);
+    return serializeHashFields(fields);
+  }
+
+  /**
+   * Returns alternating [field, value, ...] array for atomic HSET inside Lua.
+   */
+  buildFlatJobArgs(job, state = "waiting", options = {}) {
+    const serialized = this.buildJobHash(job, state, options);
+    const args = [];
+    for (const [k, v] of Object.entries(serialized)) {
+      args.push(k, v);
+    }
+    return args;
+  }
+
+  /**
+   * Deserializes a raw Redis HGETALL response into a job object.
+   */
+  deserializeJobHash(raw, context = {}) {
+    if (!raw || Object.keys(raw).length === 0 || !raw.id) {
+      return null;
+    }
+
+    const parsedData = raw.data !== undefined ? safeParse(raw.data) : undefined;
+    const parsedResult = raw.result !== undefined && raw.result !== "" ? safeParse(raw.result) : undefined;
+    const isCompleted = raw.state === "completed";
+
+    const job = {
+      id: raw.id,
+      data: parsedData,
+      state: raw.state || "waiting",
+      progress:
+        raw.progress !== undefined && Number.isFinite(Number(raw.progress))
+          ? Number(raw.progress)
+          : 0,
+      attempt:
+        raw.attempt !== undefined && Number.isFinite(Number(raw.attempt))
+          ? Number(raw.attempt)
+          : 0,
+      stalledCount:
+        raw.stalledCount !== undefined && Number.isFinite(Number(raw.stalledCount))
+          ? Number(raw.stalledCount)
+          : 0,
+      createdAt: raw.createdAt ? Number(raw.createdAt) : undefined,
+      startedAt: raw.startedAt ? Number(raw.startedAt) : undefined,
+      completedAt: raw.completedAt ? Number(raw.completedAt) : undefined,
+      failedAt: !isCompleted && raw.failedAt ? Number(raw.failedAt) : undefined,
+      retriedAt: raw.retriedAt ? Number(raw.retriedAt) : undefined,
+      lastStalledAt: raw.lastStalledAt ? Number(raw.lastStalledAt) : undefined,
+      executeAt: raw.executeAt ? Number(raw.executeAt) : undefined,
+      result: parsedResult,
+      returnValue: parsedResult,
+      failureReason: !isCompleted ? (raw.failureReason || undefined) : undefined,
+      lastError: !isCompleted ? (raw.lastError || raw.failureReason || undefined) : undefined,
+      delay: raw.delay !== undefined && raw.delay !== "" ? Number(raw.delay) : undefined,
+      runAt: raw.runAt ? Number(raw.runAt) : undefined,
+      jobTimeout: raw.jobTimeout ? Number(raw.jobTimeout) : undefined,
+      idempotencyKey: raw.idempotencyKey || null,
+      ttlSeconds:
+        raw.ttlSeconds !== undefined && raw.ttlSeconds !== "" ? Number(raw.ttlSeconds) : null
+    };
+
+    if (raw.maxRetries !== undefined && raw.maxRetries !== "") {
+      job.maxRetries = Number(raw.maxRetries);
+    }
+    if (raw.baseDelay !== undefined && raw.baseDelay !== "") {
+      job.baseDelay = Number(raw.baseDelay);
+    }
+    if (raw.maxDelay !== undefined && raw.maxDelay !== "") {
+      job.maxDelay = Number(raw.maxDelay);
+    }
+    if (raw.strategy) {
+      job.strategy = raw.strategy;
+    }
+    if (raw.jitter !== undefined && raw.jitter !== "") {
+      job.jitter = raw.jitter === "true";
+    }
+    if (raw.backoff) {
+      const parsedBackoff = safeParse(raw.backoff);
+      if (parsedBackoff && typeof parsedBackoff === "object") {
+        job.backoff = parsedBackoff;
+      }
+    }
+    if (raw.removeOnComplete) {
+      job.removeOnComplete = safeParse(raw.removeOnComplete);
+    }
+    if (raw.removeOnFail) {
+      job.removeOnFail = safeParse(raw.removeOnFail);
+    }
+
+    job.updateProgress = async (progress) => {
+      try {
+        await this.updateProgress(job.id, progress);
+        job.progress = progress;
+        if (typeof context.onUpdateProgress === "function") {
+          context.onUpdateProgress(job, progress);
+        }
+      } catch (err) {
+        if (typeof context.onError === "function") {
+          context.onError(err);
+        }
+        throw err;
+      }
+    };
+
+    return job;
+  }
+
+  /**
+   * Persists initial job metadata into Redis hash.
+   */
+  async saveJob(job, state = "waiting", options = {}) {
+    if (!job || !job.id) return;
+    const serialized = this.buildJobHash(job, state, options);
+    await this.redis.hset(this.jobKey(job.id), serialized);
   }
 
   /**
@@ -209,46 +379,8 @@ class JobStateManager {
    */
   appendSaveJob(pipeline, job, state = "waiting", options = {}) {
     if (!job || !job.id) return;
-    const opts = options || {};
-    const jobKey = this.jobKey(job.id);
-    const fields = {
-      id: job.id,
-      state,
-      data: job.data !== undefined ? safeStringify(job.data) : undefined,
-      progress: 0,
-      attempt: job.attempt ?? 0,
-      stalledCount: job.stalledCount ?? 0,
-      createdAt: job.createdAt || Date.now(),
-      delay: job.delay,
-      runAt: job.runAt,
-      idempotencyKey: job.idempotencyKey,
-      ttlSeconds: job.ttlSeconds,
-      jobTimeout: job.jobTimeout
-    };
-
-    const removeOnComplete =
-      job.removeOnComplete !== undefined
-        ? job.removeOnComplete
-        : opts.removeOnComplete !== undefined
-        ? normalizeRetentionPolicy(opts.removeOnComplete)
-        : this.defaultRemoveOnComplete;
-
-    if (removeOnComplete !== null && removeOnComplete !== undefined) {
-      fields.removeOnComplete = removeOnComplete;
-    }
-
-    const removeOnFail =
-      job.removeOnFail !== undefined
-        ? job.removeOnFail
-        : opts.removeOnFail !== undefined
-        ? normalizeRetentionPolicy(opts.removeOnFail)
-        : this.defaultRemoveOnFail;
-
-    if (removeOnFail !== null && removeOnFail !== undefined) {
-      fields.removeOnFail = removeOnFail;
-    }
-
-    pipeline.hset(jobKey, serializeHashFields(fields));
+    const serialized = this.buildJobHash(job, state, options);
+    pipeline.hset(this.jobKey(job.id), serialized);
   }
 
   /**
@@ -258,12 +390,14 @@ class JobStateManager {
     if (!jobId) return;
     const jobKey = this.jobKey(jobId);
     const now = Date.now();
-    await this.redis.hset(jobKey, {
+    const pipeline = this.redis.pipeline();
+    pipeline.hset(jobKey, {
       state: "active",
       startedAt: String(now),
       attempt: String(attempt)
     });
-    await this.redis.persist(jobKey);
+    pipeline.persist(jobKey);
+    await pipeline.exec();
   }
 
   /**
@@ -340,10 +474,12 @@ class JobStateManager {
       state: "waiting",
       ...otherFields
     };
-    await this.redis.hset(jobKey, serializeHashFields(fields));
+    const pipeline = this.redis.pipeline();
+    pipeline.hset(jobKey, serializeHashFields(fields));
     if (clearError) {
-      await this.redis.hdel(jobKey, "failureReason", "lastError", "failedAt");
+      pipeline.hdel(jobKey, "failureReason", "lastError", "failedAt");
     }
+    await pipeline.exec();
   }
 
   /**
@@ -366,16 +502,12 @@ class JobStateManager {
     }
 
     const jobKey = this.jobKey(String(jobId));
-    const result = await this.redis.eval(
-      `if redis.call('EXISTS', KEYS[1]) == 1 then
-         redis.call('HSET', KEYS[1], 'progress', ARGV[1])
-         return 1
-       else
-         return 0
-       end`,
-      1,
-      jobKey,
-      String(progress)
+    const result = await execLua(
+      this.redis,
+      "rqUpdateProgress",
+      UPDATE_PROGRESS_SPEC,
+      [jobKey],
+      [String(progress)]
     );
 
     if (result === 0) {
@@ -391,7 +523,6 @@ class JobStateManager {
     if (retentionOptions !== undefined && retentionOptions !== null) {
       effectivePolicy = normalizeRetentionPolicy(retentionOptions);
     } else {
-      // Retrieve stored policy on the job hash if available
       try {
         const fieldName = state === "completed" ? "removeOnComplete" : "removeOnFail";
         const stored = await this.redis.hget(this.jobKey(jobId), fieldName);
@@ -418,18 +549,21 @@ class JobStateManager {
     const maxAgeMs = effectivePolicy.age && effectivePolicy.age > 0 ? effectivePolicy.age * 1000 : 0;
     const maxCount = effectivePolicy.count !== undefined ? effectivePolicy.count : -1;
 
-    await this.redis.eval(
-      RETENTION_LUA,
-      2,
-      zsetKey,
-      jobKey,
-      jobId,
-      now,
-      removeImmediately,
-      maxAgeMs,
-      maxCount,
-      this.keyPrefix
+    const candidates = await execLua(
+      this.redis,
+      "rqApplyRetention",
+      APPLY_RETENTION_SPEC,
+      [zsetKey, jobKey],
+      [jobId, now, removeImmediately, maxAgeMs, maxCount]
     );
+
+    if (Array.isArray(candidates) && candidates.length > 0) {
+      for (let i = 0; i < candidates.length; i += PRUNE_BATCH_SIZE) {
+        const chunk = candidates.slice(i, i + PRUNE_BATCH_SIZE);
+        const keys = [zsetKey, ...chunk.map((id) => this.jobKey(id))];
+        await execLua(this.redis, "rqPruneJobs", PRUNE_JOBS_SPEC, keys, chunk);
+      }
+    }
   }
 
   /**
@@ -487,68 +621,7 @@ class JobStateManager {
       }
     }
 
-    const parsedData = raw.data !== undefined ? safeParse(raw.data) : undefined;
-    const parsedResult = raw.result !== undefined && raw.result !== "" ? safeParse(raw.result) : undefined;
-
-    const isCompleted = raw.state === "completed";
-
-    const job = {
-      id: raw.id,
-      data: parsedData,
-      state: raw.state || "waiting",
-      progress:
-        raw.progress !== undefined && Number.isFinite(Number(raw.progress))
-          ? Number(raw.progress)
-          : 0,
-      attempt:
-        raw.attempt !== undefined && Number.isFinite(Number(raw.attempt))
-          ? Number(raw.attempt)
-          : 0,
-      stalledCount:
-        raw.stalledCount !== undefined && Number.isFinite(Number(raw.stalledCount))
-          ? Number(raw.stalledCount)
-          : 0,
-      createdAt: raw.createdAt ? Number(raw.createdAt) : undefined,
-      startedAt: raw.startedAt ? Number(raw.startedAt) : undefined,
-      completedAt: raw.completedAt ? Number(raw.completedAt) : undefined,
-      failedAt: !isCompleted && raw.failedAt ? Number(raw.failedAt) : undefined,
-      retriedAt: raw.retriedAt ? Number(raw.retriedAt) : undefined,
-      lastStalledAt: raw.lastStalledAt ? Number(raw.lastStalledAt) : undefined,
-      result: parsedResult,
-      returnValue: parsedResult,
-      failureReason: !isCompleted ? (raw.failureReason || undefined) : undefined,
-      lastError: !isCompleted ? (raw.lastError || raw.failureReason || undefined) : undefined,
-      delay: raw.delay !== undefined && raw.delay !== "" ? Number(raw.delay) : undefined,
-      runAt: raw.runAt ? Number(raw.runAt) : undefined,
-      jobTimeout: raw.jobTimeout ? Number(raw.jobTimeout) : undefined,
-      idempotencyKey: raw.idempotencyKey || null,
-      ttlSeconds: raw.ttlSeconds ? Number(raw.ttlSeconds) : null
-    };
-
-    if (raw.removeOnComplete) {
-      job.removeOnComplete = safeParse(raw.removeOnComplete);
-    }
-    if (raw.removeOnFail) {
-      job.removeOnFail = safeParse(raw.removeOnFail);
-    }
-
-    // Attach asynchronous updateProgress method
-    job.updateProgress = async (progress) => {
-      try {
-        await this.updateProgress(job.id, progress);
-        job.progress = progress;
-        if (typeof context.onUpdateProgress === "function") {
-          context.onUpdateProgress(job, progress);
-        }
-      } catch (err) {
-        if (typeof context.onError === "function") {
-          context.onError(err);
-        }
-        throw err;
-      }
-    };
-
-    return job;
+    return this.deserializeJobHash(raw, context);
   }
 }
 
