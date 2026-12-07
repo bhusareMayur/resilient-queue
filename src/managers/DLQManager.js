@@ -1,267 +1,154 @@
-const RESET_JOB_LUA = `
-  local function resetJob(raw)
-    local ok, obj = pcall(cjson.decode, raw)
-    if not ok or type(obj) ~= 'table' then
-      return nil
+const { registerCommands, execLua } = require("../redis/LuaScripts");
+const JobStateManager = require("./JobStateManager");
+
+const RETRY_SINGLE_SPEC = {
+  numberOfKeys: 5,
+  lua: `
+    local destTypeTable = redis.call('TYPE', KEYS[2])
+    local destinationType = type(destTypeTable) == 'table' and destTypeTable.ok or destTypeTable
+    if destinationType ~= 'none' and destinationType ~= 'list' then
+      return redis.error_reply('Main queue key must be a Redis list')
     end
 
-    local len = #raw
-    local i = 1
-    while i <= len and raw:sub(i, i) ~= '{' do i = i + 1 end
-    if i > len then return nil end
-    i = i + 1
+    local dlqKey = KEYS[1]
+    local mainKey = KEYS[2]
+    local metaKey = KEYS[3]
+    local jobKey = KEYS[4]
+    local failedKey = KEYS[5]
+    local targetId = ARGV[1]
 
-    local fields = {}
-    local skipKeys = {
-      failedAt = true,
-      failureReason = true,
-      lastError = true,
-      retriedAt = true,
-      lastStalledAt = true,
-      lockToken = true
-    }
+    if not targetId or targetId == '' then
+      return 0
+    end
 
-    local hasAttempt = false
-    local hasStalledCount = false
-
-    while i <= len do
-      while i <= len and (raw:sub(i, i):match('%s') or raw:sub(i, i) == ',') do i = i + 1 end
-      if i > len or raw:sub(i, i) == '}' then break end
-
-      if raw:sub(i, i) ~= '"' then break end
-      i = i + 1
-      local keyStart = i
-      while i <= len and raw:sub(i, i) ~= '"' do
-        if raw:sub(i, i) == '\\\\' then i = i + 1 end
-        i = i + 1
+    local removed = redis.call('LREM', dlqKey, 1, targetId)
+    if removed > 0 then
+      redis.call('RPUSH', mainKey, targetId)
+      redis.call('HDEL', metaKey, targetId)
+      redis.call('ZREM', failedKey, targetId)
+      if redis.call('EXISTS', jobKey) == 1 then
+        redis.call('HSET', jobKey, 'state', 'waiting', 'attempt', '0', 'stalledCount', '0', 'progress', '0')
+        redis.call('HDEL', jobKey, 'failedAt', 'failureReason', 'lastError', 'retriedAt', 'lastStalledAt', 'lockToken')
+        redis.call('PERSIST', jobKey)
       end
-      local key = raw:sub(keyStart, i - 1)
-      i = i + 1
-
-      while i <= len and raw:sub(i, i) ~= ':' do i = i + 1 end
-      i = i + 1
-      while i <= len and raw:sub(i, i):match('%s') do i = i + 1 end
-
-      local valStart = i
-      local c = raw:sub(i, i)
-      if c == '"' then
-        i = i + 1
-        while i <= len and raw:sub(i, i) ~= '"' do
-          if raw:sub(i, i) == '\\\\' then i = i + 1 end
-          i = i + 1
-        end
-        i = i + 1
-      elseif c == '{' or c == '[' then
-        local depth = 1
-        local inString = false
-        i = i + 1
-        while i <= len and depth > 0 do
-          local ch = raw:sub(i, i)
-          if inString then
-            if ch == '\\\\' then
-              i = i + 1
-            elseif ch == '"' then
-              inString = false
-            end
-          else
-            if ch == '"' then
-              inString = true
-            elseif ch == '{' or ch == '[' then
-              depth = depth + 1
-            elseif ch == '}' or ch == ']' then
-              depth = depth - 1
-            end
-          end
-          i = i + 1
-        end
-      else
-        while i <= len and raw:sub(i, i) ~= ',' and raw:sub(i, i) ~= '}' and not raw:sub(i, i):match('%s') do
-          i = i + 1
-        end
-      end
-      local val = raw:sub(valStart, i - 1)
-
-      if not skipKeys[key] then
-        if key == 'attempt' then
-          hasAttempt = true
-          table.insert(fields, '"attempt":0')
-        elseif key == 'stalledCount' then
-          hasStalledCount = true
-          table.insert(fields, '"stalledCount":0')
-        else
-          table.insert(fields, '"' .. key .. '":' .. val)
-        end
-      end
+      return 1
     end
 
-    if not hasAttempt then
-      table.insert(fields, '"attempt":0')
-    end
-    if not hasStalledCount then
-      table.insert(fields, '"stalledCount":0')
-    end
-
-    return '{' .. table.concat(fields, ',') .. '}'
-  end
-`;
-
-const RETRY_SINGLE_SCRIPT = `
-  ${RESET_JOB_LUA}
-
-  local destTypeTable = redis.call('TYPE', KEYS[2])
-  local destinationType = type(destTypeTable) == 'table' and destTypeTable.ok or destTypeTable
-  if destinationType ~= 'none' and destinationType ~= 'list' then
-    return redis.error_reply('Main queue key must be a Redis list')
-  end
-
-  local dlqKey = KEYS[1]
-  local mainKey = KEYS[2]
-  local metaKey = KEYS[3]
-  local prefix = KEYS[4]
-  local targetId = ARGV[1]
-
-  if not targetId or targetId == '' then
     return 0
-  end
+  `
+};
 
-  local items = redis.call('LRANGE', dlqKey, 0, -1)
-  for _, rawJob in ipairs(items) do
-    local ok, obj = pcall(cjson.decode, rawJob)
-    if ok and obj and type(obj) == 'table' and tostring(obj.id) == targetId then
-      local removed = redis.call('LREM', dlqKey, 1, rawJob)
-      if removed > 0 then
-        local resetRaw = resetJob(rawJob)
-        if resetRaw then
-          redis.call('RPUSH', mainKey, resetRaw)
-          redis.call('HDEL', metaKey, targetId)
-          if prefix and prefix ~= '' then
-            local jobKey = prefix .. ':job:' .. targetId
-            if redis.call('EXISTS', jobKey) == 1 then
-              redis.call('HSET', jobKey, 'state', 'waiting', 'attempt', '0', 'progress', '0')
-              redis.call('HDEL', jobKey, 'failedAt', 'failureReason', 'lastError')
-              redis.call('PERSIST', jobKey)
-            end
-            redis.call('ZREM', prefix .. ':failed', targetId)
-          end
-          return 1
-        else
-          redis.call('RPUSH', dlqKey, rawJob)
-          return 0
-        end
-      end
-    end
-  end
-
-  return 0
-`;
-
-const RETRY_ALL_SCRIPT = `
-  ${RESET_JOB_LUA}
-
-  local destTypeTable = redis.call('TYPE', KEYS[2])
-  local destinationType = type(destTypeTable) == 'table' and destTypeTable.ok or destTypeTable
-  if destinationType ~= 'none' and destinationType ~= 'list' then
-    return redis.error_reply('Main queue key must be a Redis list')
-  end
-
-  local dlqKey = KEYS[1]
-  local mainKey = KEYS[2]
-  local metaKey = KEYS[3]
-  local prefix = KEYS[4]
-  local limit = tonumber(ARGV[1])
-  local count = 0
-
-  local items = redis.call('LRANGE', dlqKey, 0, -1)
-  for _, rawJob in ipairs(items) do
-    if limit and limit > 0 and count >= limit then
-      break
+const RETRY_BATCH_SPEC = {
+  lua: `
+    local destTypeTable = redis.call('TYPE', KEYS[2])
+    local destinationType = type(destTypeTable) == 'table' and destTypeTable.ok or destTypeTable
+    if destinationType ~= 'none' and destinationType ~= 'list' then
+      return redis.error_reply('Main queue key must be a Redis list')
     end
 
-    local ok, obj = pcall(cjson.decode, rawJob)
-    if ok and obj and type(obj) == 'table' and obj.id then
-      local removed = redis.call('LREM', dlqKey, 1, rawJob)
+    local dlqKey = KEYS[1]
+    local mainKey = KEYS[2]
+    local metaKey = KEYS[3]
+    local failedKey = KEYS[4]
+    local count = 0
+
+    for i = 1, #ARGV do
+      local targetId = ARGV[i]
+      local removed = redis.call('LREM', dlqKey, 1, targetId)
       if removed > 0 then
-        local resetRaw = resetJob(rawJob)
-        if resetRaw then
-          redis.call('RPUSH', mainKey, resetRaw)
-          redis.call('HDEL', metaKey, tostring(obj.id))
-          if prefix and prefix ~= '' then
-            local jobKey = prefix .. ':job:' .. tostring(obj.id)
-            if redis.call('EXISTS', jobKey) == 1 then
-              redis.call('HSET', jobKey, 'state', 'waiting', 'attempt', '0', 'progress', '0')
-              redis.call('HDEL', jobKey, 'failedAt', 'failureReason', 'lastError')
-              redis.call('PERSIST', jobKey)
-            end
-            redis.call('ZREM', prefix .. ':failed', tostring(obj.id))
-          end
-          count = count + 1
-        else
-          redis.call('RPUSH', dlqKey, rawJob)
-        end
-      end
-    end
-  end
-
-  return count
-`;
-
-const REMOVE_JOB_SCRIPT = `
-  local dlqKey = KEYS[1]
-  local metaKey = KEYS[2]
-  local prefix = KEYS[3]
-  local targetId = ARGV[1]
-
-  if not targetId or targetId == '' then
-    return 0
-  end
-
-  local items = redis.call('LRANGE', dlqKey, 0, -1)
-  for _, rawJob in ipairs(items) do
-    local ok, obj = pcall(cjson.decode, rawJob)
-    if ok and obj and type(obj) == 'table' and tostring(obj.id) == targetId then
-      local removed = redis.call('LREM', dlqKey, 1, rawJob)
-      if removed > 0 then
+        redis.call('RPUSH', mainKey, targetId)
         redis.call('HDEL', metaKey, targetId)
-        if prefix and prefix ~= '' then
-          redis.call('DEL', prefix .. ':job:' .. targetId)
-          redis.call('ZREM', prefix .. ':failed', targetId)
+        redis.call('ZREM', failedKey, targetId)
+        local jobKey = KEYS[4 + i]
+        if redis.call('EXISTS', jobKey) == 1 then
+          redis.call('HSET', jobKey, 'state', 'waiting', 'attempt', '0', 'stalledCount', '0', 'progress', '0')
+          redis.call('HDEL', jobKey, 'failedAt', 'failureReason', 'lastError', 'retriedAt', 'lastStalledAt', 'lockToken')
+          redis.call('PERSIST', jobKey)
         end
-        return 1
+        count = count + 1
       end
     end
-  end
 
-  return 0
-`;
+    return count
+  `
+};
 
-const PURGE_SCRIPT = `
-  local dlqKey = KEYS[1]
-  local metaKey = KEYS[2]
-  local prefix = KEYS[3]
+const REMOVE_JOB_SPEC = {
+  numberOfKeys: 4,
+  lua: `
+    local dlqKey = KEYS[1]
+    local metaKey = KEYS[2]
+    local jobKey = KEYS[3]
+    local failedKey = KEYS[4]
+    local targetId = ARGV[1]
 
-  local total = redis.call('LLEN', dlqKey)
-  if total == 0 then
+    if not targetId or targetId == '' then
+      return 0
+    end
+
+    local removed = redis.call('LREM', dlqKey, 1, targetId)
+    if removed > 0 then
+      redis.call('HDEL', metaKey, targetId)
+      redis.call('DEL', jobKey)
+      redis.call('ZREM', failedKey, targetId)
+      return 1
+    end
+
     return 0
-  end
+  `
+};
 
-  local items = redis.call('LRANGE', dlqKey, 0, -1)
-  for _, rawJob in ipairs(items) do
-    local ok, obj = pcall(cjson.decode, rawJob)
-    if ok and obj and type(obj) == 'table' and obj.id then
-      redis.call('HDEL', metaKey, tostring(obj.id))
-      if prefix and prefix ~= '' then
-        redis.call('DEL', prefix .. ':job:' .. tostring(obj.id))
-        redis.call('ZREM', prefix .. ':failed', tostring(obj.id))
-      end
+const PURGE_BATCH_SPEC = {
+  lua: `
+    local dlqKey = KEYS[1]
+    local metaKey = KEYS[2]
+    local failedKey = KEYS[3]
+    local validCount = tonumber(ARGV[1]) or 0
+    local purged = 0
+
+    for i = 1, validCount do
+      local id = ARGV[1 + i]
+      local removed = redis.call('LREM', dlqKey, 0, id)
+      purged = purged + removed
+      redis.call('HDEL', metaKey, id)
+      redis.call('ZREM', failedKey, id)
+      redis.call('DEL', KEYS[3 + i])
     end
-  end
 
-  redis.call('DEL', dlqKey)
-  return total
-`;
+    for j = validCount + 2, #ARGV do
+      local removed = redis.call('LREM', dlqKey, 0, ARGV[j])
+      purged = purged + removed
+    end
+
+    return purged
+  `
+};
+
+const LUA_COMMANDS = {
+  rqRetrySingleDLQ: RETRY_SINGLE_SPEC,
+  rqRetryBatchDLQ: RETRY_BATCH_SPEC,
+  rqRemoveDLQ: REMOVE_JOB_SPEC,
+  rqPurgeBatchDLQ: PURGE_BATCH_SPEC
+};
+
+const BATCH_SIZE = 500;
+
+function isCorruptedJsonEntry(raw) {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trimStart();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    return !parsed || typeof parsed !== "object" || Array.isArray(parsed);
+  } catch {
+    return true;
+  }
+}
 
 /**
- * Handles Dead Letter Queue (DLQ) operations.
+ * Handles Dead Letter Queue (DLQ) operations using ID-referenced Redis lists.
  */
 class DLQManager {
   constructor(redisClient, keyPrefix = "rq", options = {}) {
@@ -283,23 +170,45 @@ class DLQManager {
     this.dlqKey = `${this.keyPrefix}:dlq`;
     this.mainQueueKey = `${this.keyPrefix}:main`;
     this.stalledMetaKey = `${this.keyPrefix}:stalled_meta`;
+    this.failedKey = `${this.keyPrefix}:failed`;
+
+    registerCommands(this.redis, LUA_COMMANDS);
+  }
+
+  _jobKey(jobId) {
+    return this.jobStateManager
+      ? this.jobStateManager.jobKey(jobId)
+      : `${this.keyPrefix}:job:${jobId}`;
   }
 
   /**
-   * Moves a failed job to DLQ.
+   * Moves a failed job to DLQ (stores job ID in DLQ list and updates job hash state).
    */
   async moveToDLQ(job, reason) {
+    const failureReason =
+      reason?.message || (typeof reason === "string" ? reason : "Unknown error");
     const failedJob = {
       ...job,
+      state: "failed",
       failedAt: Date.now(),
-      failureReason: reason?.message || (typeof reason === "string" ? reason : "Unknown error")
+      failureReason
     };
 
-    await this.redis.rpush(this.dlqKey, JSON.stringify(failedJob));
+    const jobId = job && job.id ? String(job.id) : null;
+    if (jobId) {
+      await this.redis.rpush(this.dlqKey, jobId);
 
-    if (this.jobStateManager && job && job.id) {
-      const retention = job.removeOnFail ?? job._retentionOptions?.removeOnFail;
-      await this.jobStateManager.transitionToFailed(job.id, reason, retention);
+      if (this.jobStateManager) {
+        const key = this._jobKey(jobId);
+        const exists = await this.redis.exists(key);
+        if (exists === 0) {
+          await this.jobStateManager.saveJob(failedJob, "failed");
+        }
+        const retention = job.removeOnFail ?? job._retentionOptions?.removeOnFail;
+        await this.jobStateManager.transitionToFailed(jobId, reason, retention);
+      }
+    } else {
+      await this.redis.rpush(this.dlqKey, JSON.stringify(failedJob));
     }
 
     if (typeof this.onDLQ === "function") {
@@ -316,7 +225,7 @@ class DLQManager {
   }
 
   /**
-   * Retrieves paginated DLQ jobs.
+   * Retrieves paginated DLQ jobs, hydrating each job from its Redis hash.
    */
   async getDLQ(options = {}) {
     const { start = 0, limit = 50, order = "asc" } = options || {};
@@ -341,55 +250,97 @@ class DLQManager {
       return { total: totalCount, jobs: [] };
     }
 
-    let rawJobs = [];
+    let rawEntries = [];
     if (normalizedOrder === "desc") {
       const rangeEnd = totalCount - 1 - start;
       const rangeStart = Math.max(0, totalCount - start - limit);
-      rawJobs = await this.redis.lrange(this.dlqKey, rangeStart, rangeEnd);
-      rawJobs.reverse();
+      rawEntries = await this.redis.lrange(this.dlqKey, rangeStart, rangeEnd);
+      rawEntries.reverse();
     } else {
       const rangeStart = start;
       const rangeEnd = start + limit - 1;
-      rawJobs = await this.redis.lrange(this.dlqKey, rangeStart, rangeEnd);
+      rawEntries = await this.redis.lrange(this.dlqKey, rangeStart, rangeEnd);
     }
 
-    const jobs = [];
-    for (const raw of rawJobs) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object") {
-          jobs.push(parsed);
-        } else {
-          jobs.push({
-            id: null,
-            raw,
-            corrupted: true,
-            error: "Invalid JSON payload"
+    const parsedSlots = [];
+    const idsToHydrate = [];
+
+    for (const raw of rawEntries) {
+      const trimmed = typeof raw === "string" ? raw.trimStart() : "";
+      if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            parsedSlots.push({ kind: "json", job: parsed });
+          } else {
+            parsedSlots.push({
+              kind: "corrupted",
+              job: { id: null, raw, corrupted: true, error: "Invalid JSON payload" }
+            });
+          }
+        } catch (err) {
+          parsedSlots.push({
+            kind: "corrupted",
+            job: { id: null, raw, corrupted: true, error: err.message || "Invalid JSON" }
           });
         }
-      } catch (err) {
-        jobs.push({
-          id: null,
-          raw,
-          corrupted: true,
-          error: err.message || "Invalid JSON"
-        });
+      } else {
+        const id = String(raw);
+        parsedSlots.push({ kind: "id", id });
+        idsToHydrate.push(id);
       }
     }
 
-    const idsToFetch = jobs
-      .filter((j) => j && j.id && !j.corrupted && (j.failedAt === undefined || j.failureReason === undefined))
-      .map((j) => String(j.id));
+    const hashMap = new Map();
+    const metaMap = new Map();
 
-    if (idsToFetch.length > 0) {
+    if (idsToHydrate.length > 0) {
       const pipeline = this.redis.pipeline();
-      for (const id of idsToFetch) {
+      for (const id of idsToHydrate) {
+        pipeline.hgetall(this._jobKey(id));
         pipeline.hget(this.stalledMetaKey, id);
       }
       const results = await pipeline.exec();
-      const metaMap = new Map();
-      idsToFetch.forEach((id, idx) => {
-        const [err, res] = results[idx] || [];
+      const hydrator =
+        this.jobStateManager || new JobStateManager(this.redis, this.keyPrefix);
+
+      for (let i = 0; i < idsToHydrate.length; i++) {
+        const id = idsToHydrate[i];
+        const [hashErr, rawHash] = results[i * 2] || [];
+        const [metaErr, rawMeta] = results[i * 2 + 1] || [];
+
+        if (!hashErr && rawHash && typeof rawHash === "object" && Object.keys(rawHash).length > 0 && rawHash.id) {
+          hashMap.set(id, hydrator.deserializeJobHash(rawHash));
+        }
+
+        if (!metaErr && rawMeta) {
+          try {
+            metaMap.set(id, JSON.parse(rawMeta));
+          } catch {
+            // ignore malformed metadata
+          }
+        }
+      }
+    }
+
+    // Also fetch stalled_meta for any legacy JSON entries missing failure fields
+    const legacyMetaIds = parsedSlots
+      .filter(
+        (s) =>
+          s.kind === "json" &&
+          s.job.id &&
+          (s.job.failedAt === undefined || s.job.failureReason === undefined)
+      )
+      .map((s) => String(s.job.id));
+
+    if (legacyMetaIds.length > 0) {
+      const pipeline = this.redis.pipeline();
+      for (const id of legacyMetaIds) {
+        pipeline.hget(this.stalledMetaKey, id);
+      }
+      const metaResults = await pipeline.exec();
+      legacyMetaIds.forEach((id, idx) => {
+        const [err, res] = metaResults[idx] || [];
         if (!err && res) {
           try {
             metaMap.set(id, JSON.parse(res));
@@ -398,34 +349,48 @@ class DLQManager {
           }
         }
       });
+    }
 
-      for (const job of jobs) {
-        if (job && job.id && metaMap.has(String(job.id))) {
-          const meta = metaMap.get(String(job.id));
-          if (job.failedAt === undefined && meta.failedAt !== undefined) {
-            job.failedAt = meta.failedAt;
-          }
-          if (job.failureReason === undefined && meta.failureReason !== undefined) {
-            job.failureReason = meta.failureReason;
-          }
-          if (meta.stalledCount !== undefined) {
-            job.stalledCount = meta.stalledCount;
-          }
-          if (meta.lastStalledAt !== undefined) {
-            job.lastStalledAt = meta.lastStalledAt;
-          }
-          if (meta.attempt !== undefined && job.attempt === undefined) {
-            job.attempt = meta.attempt;
-          }
+    const jobs = [];
+    for (const slot of parsedSlots) {
+      if (slot.kind === "corrupted") {
+        jobs.push(slot.job);
+        continue;
+      }
+
+      const job =
+        slot.kind === "id"
+          ? hashMap.get(slot.id) || { id: slot.id }
+          : slot.job;
+
+      const meta = job && job.id ? metaMap.get(String(job.id)) : null;
+      if (meta) {
+        if (job.failedAt === undefined && meta.failedAt !== undefined) {
+          job.failedAt = meta.failedAt;
+        }
+        if (job.failureReason === undefined && meta.failureReason !== undefined) {
+          job.failureReason = meta.failureReason;
+        }
+        if (meta.stalledCount !== undefined) {
+          job.stalledCount = meta.stalledCount;
+        }
+        if (meta.lastStalledAt !== undefined) {
+          job.lastStalledAt = meta.lastStalledAt;
+        }
+        if (meta.attempt !== undefined && job.attempt === undefined) {
+          job.attempt = meta.attempt;
         }
       }
+
+      jobs.push(job);
     }
 
     return { total: totalCount, jobs };
   }
 
   /**
-   * Atomically retries a specific DLQ job by moving it back to the main queue.
+   * Atomically retries a specific DLQ job by moving its ID back to the main queue
+   * and resetting its hash state and failure metadata.
    */
   async retryDLQJob(jobId) {
     if (!jobId || (typeof jobId !== "string" && typeof jobId !== "number")) {
@@ -433,21 +398,25 @@ class DLQManager {
     }
 
     const targetId = String(jobId);
-    const result = await this.redis.eval(
-      RETRY_SINGLE_SCRIPT,
-      4,
-      this.dlqKey,
-      this.mainQueueKey,
-      this.stalledMetaKey,
-      this.keyPrefix,
-      targetId
+    const result = await execLua(
+      this.redis,
+      "rqRetrySingleDLQ",
+      RETRY_SINGLE_SPEC,
+      [
+        this.dlqKey,
+        this.mainQueueKey,
+        this.stalledMetaKey,
+        this._jobKey(targetId),
+        this.failedKey
+      ],
+      [targetId]
     );
 
     return result === 1;
   }
 
   /**
-   * Atomically retries DLQ jobs in batches by moving them back to the main queue.
+   * Atomically retries DLQ jobs in batches by moving their IDs back to the main queue.
    */
   async retryAllDLQ(options = {}) {
     const { limit } = options || {};
@@ -461,22 +430,61 @@ class DLQManager {
       }
     }
 
-    const limitArg = typeof limit === "number" && limit > 0 ? limit : 0;
-    const result = await this.redis.eval(
-      RETRY_ALL_SCRIPT,
-      4,
-      this.dlqKey,
-      this.mainQueueKey,
-      this.stalledMetaKey,
-      this.keyPrefix,
-      limitArg
-    );
+    const entries = await this.redis.lrange(this.dlqKey, 0, -1);
+    if (!entries || entries.length === 0) {
+      return 0;
+    }
 
-    return Number(result);
+    const maxToRetry = typeof limit === "number" && limit > 0 ? limit : entries.length;
+    const targetIds = [];
+    for (const raw of entries) {
+      if (targetIds.length >= maxToRetry) break;
+      if (!isCorruptedJsonEntry(raw)) {
+        const trimmed = String(raw).trimStart();
+        if (trimmed.startsWith("{")) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed && parsed.id) {
+              targetIds.push(String(parsed.id));
+            }
+          } catch {
+            // skip corrupted
+          }
+        } else if (raw) {
+          targetIds.push(String(raw));
+        }
+      }
+    }
+
+    if (targetIds.length === 0) {
+      return 0;
+    }
+
+    let totalRetried = 0;
+    for (let i = 0; i < targetIds.length; i += BATCH_SIZE) {
+      const chunk = targetIds.slice(i, i + BATCH_SIZE);
+      const keys = [
+        this.dlqKey,
+        this.mainQueueKey,
+        this.stalledMetaKey,
+        this.failedKey,
+        ...chunk.map((id) => this._jobKey(id))
+      ];
+      const count = await execLua(
+        this.redis,
+        "rqRetryBatchDLQ",
+        RETRY_BATCH_SPEC,
+        keys,
+        chunk
+      );
+      totalRetried += Number(count) || 0;
+    }
+
+    return totalRetried;
   }
 
   /**
-   * Removes a specific failed job from DLQ.
+   * Removes a specific failed job from DLQ and cleans up its Redis hash and metadata.
    */
   async removeDLQJob(jobId) {
     if (!jobId || (typeof jobId !== "string" && typeof jobId !== "number")) {
@@ -484,31 +492,74 @@ class DLQManager {
     }
 
     const targetId = String(jobId);
-    const result = await this.redis.eval(
-      REMOVE_JOB_SCRIPT,
-      3,
-      this.dlqKey,
-      this.stalledMetaKey,
-      this.keyPrefix,
-      targetId
+    const result = await execLua(
+      this.redis,
+      "rqRemoveDLQ",
+      REMOVE_JOB_SPEC,
+      [
+        this.dlqKey,
+        this.stalledMetaKey,
+        this._jobKey(targetId),
+        this.failedKey
+      ],
+      [targetId]
     );
 
     return result === 1;
   }
 
   /**
-   * Purges all jobs from DLQ and cleans associated metadata.
+   * Purges all jobs from DLQ and cleans associated metadata and job hashes.
    */
   async purgeDLQ() {
-    const result = await this.redis.eval(
-      PURGE_SCRIPT,
-      3,
-      this.dlqKey,
-      this.stalledMetaKey,
-      this.keyPrefix
-    );
+    const entries = await this.redis.lrange(this.dlqKey, 0, -1);
+    if (!entries || entries.length === 0) {
+      return 0;
+    }
 
-    return Number(result);
+    let totalPurged = 0;
+    for (let i = 0; i < entries.length; i += BATCH_SIZE) {
+      const chunk = entries.slice(i, i + BATCH_SIZE);
+      const validIds = [];
+      const rawExtras = [];
+
+      for (const raw of chunk) {
+        const trimmed = typeof raw === "string" ? raw.trimStart() : "";
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+          rawExtras.push(raw);
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === "object" && parsed.id) {
+              validIds.push(String(parsed.id));
+            }
+          } catch {
+            // corrupted entry; rawExtras still removes it from dlqKey
+          }
+        } else if (raw) {
+          validIds.push(String(raw));
+        }
+      }
+
+      const uniqueValidIds = Array.from(new Set(validIds));
+      const keys = [
+        this.dlqKey,
+        this.stalledMetaKey,
+        this.failedKey,
+        ...uniqueValidIds.map((id) => this._jobKey(id))
+      ];
+      const args = [uniqueValidIds.length, ...uniqueValidIds, ...rawExtras];
+
+      const purged = await execLua(
+        this.redis,
+        "rqPurgeBatchDLQ",
+        PURGE_BATCH_SPEC,
+        keys,
+        args
+      );
+      totalPurged += Number(purged) || 0;
+    }
+
+    return totalPurged;
   }
 }
 

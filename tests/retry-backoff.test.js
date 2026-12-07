@@ -694,11 +694,13 @@ describe("Configurable Retry Backoff Engine", () => {
       const delayedJobs = await redis.zrangebyscore(delayedKey, "-inf", "+inf", "WITHSCORES");
 
       expect(delayedJobs.length).toBeGreaterThanOrEqual(2); // member and score
-      const member = JSON.parse(delayedJobs[0]);
+      const jobId = delayedJobs[0];
       const score = parseFloat(delayedJobs[1]);
+      const storedJob = await queue.getJob(jobId);
 
-      expect(member.data.order).toBe("check-score");
-      expect(member.attempt).toBe(1);
+      expect(storedJob).not.toBeNull();
+      expect(storedJob.data.order).toBe("check-score");
+      expect(storedJob.attempt).toBe(1);
       expect(score).toBeGreaterThanOrEqual(beforeEnqueue + 2000);
       expect(score).toBeLessThanOrEqual(Date.now() + 2000);
     });
@@ -923,14 +925,15 @@ describe("Configurable Retry Backoff Engine", () => {
         }
       });
 
-      // Push serialized job to Redis (simulating a job enqueued by another Node.js process)
-      await redis.rpush("rq:main", JSON.stringify({
+      // Seed job hash + ID in rq:main (simulating a job enqueued by another Node.js process)
+      await queue.jobStateManager.saveJob({
         id: "distributed-fallback-id",
         data: { test: "distributed-fallback" },
         attempt: 0,
         createdAt: Date.now(),
         backoff: { strategy: "custom" }
-      }));
+      }, "waiting");
+      await redis.rpush("rq:main", "distributed-fallback-id");
 
       await waitForCondition(() => retryingEvents.length >= 1);
 
@@ -952,13 +955,14 @@ describe("Configurable Retry Backoff Engine", () => {
       });
 
       // Job in Redis has strategy: "custom" but worker has no fn
-      await redis.rpush("rq:main", JSON.stringify({
+      await queue.jobStateManager.saveJob({
         id: "no-fn-distributed-id",
         data: { test: "no-fn" },
         attempt: 0,
         createdAt: Date.now(),
         backoff: { strategy: "custom" }
-      }));
+      }, "waiting");
+      await redis.rpush("rq:main", "no-fn-distributed-id");
 
       await waitForCondition(() => dlqEvents.length === 1);
 

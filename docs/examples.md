@@ -328,42 +328,31 @@ process.on("SIGINT", () => handleShutdown("SIGINT"));
 
 ## 10. Inspecting and Reprocessing the DLQ
 
-View failed jobs in `rq:dlq` and selectively re-enqueue them after resolving an incident.
+View failed jobs in `rq:dlq` and atomically requeue or remove them after resolving an incident.
 
 ```javascript
-const Redis = require("ioredis");
 const { ResilientQueue } = require("@mayurbhusare/resilient-queue");
 
-const redis = new Redis("redis://127.0.0.1:6379");
 const queue = new ResilientQueue({ redisUrl: "redis://127.0.0.1:6379" });
 
 async function inspectAndReprocessDLQ() {
-  const count = await redis.llen("rq:dlq");
+  const count = await queue.getDLQCount();
   console.log(`Jobs currently in DLQ: ${count}`);
 
-  // Fetch first 5 failed jobs
-  const failedItems = await redis.lrange("rq:dlq", 0, 4);
+  // Fetch first 5 failed jobs (hydrated from rq:job:<id>)
+  const { jobs } = await queue.getDLQ({ start: 0, limit: 5 });
 
-  for (const item of failedItems) {
-    const failedJob = JSON.parse(item);
+  for (const failedJob of jobs) {
     console.log(`- Job ${failedJob.id}: failed after ${failedJob.attempt} attempts.`);
     console.log(`  Reason: ${failedJob.failureReason}`);
     console.log(`  Payload:`, failedJob.data);
   }
 
-  // To reprocess: pop a job from DLQ and re-enqueue it
-  const popped = await redis.rpop("rq:dlq");
-  if (popped) {
-    const jobToRetry = JSON.parse(popped);
-    const newJobId = await queue.enqueue(jobToRetry.data, {
-      idempotencyKey: jobToRetry.idempotencyKey,
-      ttlSeconds: jobToRetry.ttlSeconds
-    });
-    console.log(`Re-enqueued DLQ job as ${newJobId}`);
-  }
+  // Atomically requeue failed jobs back to the main queue
+  const requeued = await queue.retryAllDLQ({ limit: 5 });
+  console.log(`Requeued ${requeued} DLQ jobs`);
 
   await queue.close();
-  await redis.quit();
 }
 
 inspectAndReprocessDLQ().catch(console.error);

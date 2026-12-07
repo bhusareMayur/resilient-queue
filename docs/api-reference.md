@@ -83,12 +83,16 @@ Initializes a new `ResilientQueue` instance.
 
 - `options` (`QueueOptions`): Configuration options object. See [QueueOptions](#queueoptions) for all fields. Includes:
   - `jobTimeout` (`number`, optional): Default execution timeout in milliseconds for all jobs.
+  - `timeoutGracePeriod` (`number`, optional): Grace period in milliseconds to wait for cooperative handler cleanup after timeout before releasing the concurrency slot. Default: `Math.min(5000, lockDuration)`.
+  - `maxDelayedPollInterval` (`number`, optional): Maximum sleep cap in milliseconds for the adaptive delayed scheduler. Default: `5000`.
+  - `autoHashTag` (`boolean`, optional): Automatically wrap untagged `keyPrefix` as `{keyPrefix}` in Redis Cluster mode. Default: `true`.
   - `maxRetries` (`number`, optional): Maximum retry attempts before routing to the DLQ. Default: `3`.
   - `baseDelay` (`number`, optional): Base retry delay in milliseconds. Default: `500`.
   - `maxDelay` (`number`, optional): Maximum delay cap in milliseconds for exponential backoff. Default: `60000`.
   - `backoff` (`BackoffOptions | BackoffStrategy | CustomBackoffFn`, optional): Configurable retry backoff engine settings.
   - `strategy` (`BackoffStrategy`, optional): Backoff strategy (`"exponential"`, `"fixed"`, or `"custom"`). Default: `"exponential"`.
   - `jitter` (`boolean`, optional): Enables Equal Jitter for exponential or ±20% jitter for fixed. Default: `false`.
+  - `delays` (`number[]`, optional): Declarative per-attempt delay schedule in milliseconds (serializable in Redis).
 
 #### Throws
 
@@ -134,6 +138,8 @@ Pushes a new job to the tail of the main queue or schedules it in the delayed so
   - `maxDelay` (`number`, optional): Per-job maximum delay cap in milliseconds.
   - `strategy` (`BackoffStrategy`, optional): Per-job backoff strategy.
   - `jitter` (`boolean`, optional): Per-job jitter flag.
+  - `delays` (`number[]`, optional): Declarative per-attempt delay schedule in milliseconds (distributed-safe; persisted in Redis).
+  - `fn` (`CustomBackoffFn`, optional): Per-job custom backoff callback (local process memory only; define `fn` at queue/worker level or use `delays` for distributed safety).
 
 #### Returns
 
@@ -231,12 +237,14 @@ Starts worker polling and processing jobs from the queue.
 - `options` (`ProcessOptions`, optional):
   - `concurrency` (`number`, optional): Positive integer specifying how many jobs can run concurrently in this worker instance. Default: `1`.
   - `jobTimeout` (`number`, optional): Worker-level execution timeout in milliseconds, overriding the queue default.
+  - `timeoutGracePeriod` (`number`, optional): Worker-level grace period in milliseconds after a timeout before releasing the concurrency slot.
   - `maxRetries` (`number`, optional): Worker-level maximum retry attempts, overriding queue defaults.
   - `baseDelay` (`number`, optional): Worker-level base delay in milliseconds, overriding queue defaults.
   - `maxDelay` (`number`, optional): Worker-level maximum retry delay cap in milliseconds, overriding queue defaults.
   - `strategy` (`BackoffStrategy`, optional): Worker-level backoff strategy (`"exponential" | "fixed" | "custom"`).
   - `jitter` (`boolean`, optional): Worker-level toggle for random jitter.
-  - `fn` (`CustomBackoffFn`, optional): Worker-level custom backoff callback.
+  - `delays` (`number[]`, optional): Worker-level declarative per-attempt delay schedule in milliseconds.
+  - `fn` (`CustomBackoffFn`, optional): Worker-level custom backoff callback (distributed-safe across jobs).
   - `backoff` (`BackoffOptions | BackoffStrategy | CustomBackoffFn`, optional): Worker-level nested backoff configuration.
 
 #### Returns
@@ -347,7 +355,7 @@ if (job) {
 
 ### `queue.getJobMetadata(jobId)`
 
-Retrieves recovery and failure metadata stored for a job outside its raw JSON payload in `<keyPrefix>:stalled_meta`.
+Retrieves recovery and failure metadata stored for a job outside its `<keyPrefix>:job:<id>` hash in `<keyPrefix>:stalled_meta`.
 
 #### Parameters
 
@@ -1147,15 +1155,16 @@ All Redis keys are namespaced with the configured `keyPrefix` (default: `"rq"`):
 
 | Redis Key | Redis Type | Description |
 | :--- | :--- | :--- |
-| `<keyPrefix>:main` | `List` | FIFO queue holding pending jobs awaiting consumption. |
-| `<keyPrefix>:active` | `List` | In-flight jobs currently being processed by workers. |
+| `<keyPrefix>:main` | `List` | FIFO queue holding waiting job IDs awaiting consumption. |
+| `<keyPrefix>:active` | `List` | In-flight job IDs currently being processed by workers. |
 | `<keyPrefix>:locks` | `Sorted Set` | Active job visibility locks. Member: `jobId`, Score: lease expiration timestamp (ms). |
 | `<keyPrefix>:lock_tokens` | `Hash` | Fencing tokens for active jobs. Field: `jobId`, Value: `lockToken` (UUID). |
 | `<keyPrefix>:stalled_meta` | `Hash` | External recovery metadata. Field: `jobId`, Value: JSON metadata (`stalledCount`, `attempt`, `failureReason`). |
-| `<keyPrefix>:delayed` | `Sorted Set` | Scheduled retries. Member: serialized retry job, Score: execution timestamp (ms). |
-| `<keyPrefix>:dlq` | `List` | Dead-Letter Queue storing permanently failed jobs with diagnostics. |
+| `<keyPrefix>:delayed` | `Sorted Set` | Scheduled delayed/retry job IDs. Member: `jobId`, Score: execution timestamp (ms). |
+| `<keyPrefix>:dlq` | `List` | Dead-Letter Queue storing permanently failed job IDs. |
 | `<keyPrefix>:idempotency:<key>` | `String` | Idempotency key mapping to registered job ID with optional TTL. |
 | `<keyPrefix>:paused` | `String` | Shared pause flag (`"1"`) coordinating pause state across distributed workers. |
-| `<keyPrefix>:job:<id>` | `Hash` | Persistent job state record, execution timestamps, progress, return values, and failure diagnostics. |
+| `<keyPrefix>:control` | `Pub/Sub Channel` | Lightweight control channel for instant pause/resume notifications and early delayed-scheduler wakeups. |
+| `<keyPrefix>:job:<id>` | `Hash` | Persistent single-source-of-truth job record, payload, execution timestamps, progress, return values, and failure diagnostics. |
 | `<keyPrefix>:completed` | `Sorted Set` | Index of completed job IDs ordered by completion timestamp for count-based retention pruning. |
 | `<keyPrefix>:failed` | `Sorted Set` | Index of failed job IDs ordered by failure timestamp for count-based retention pruning. |

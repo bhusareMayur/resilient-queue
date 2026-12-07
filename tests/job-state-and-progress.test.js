@@ -208,8 +208,9 @@ describe("Job State & Progress Tracking", () => {
       expect(delayedJob.lastError).toBe("Temporary timeout");
       expect(typeof delayedJob.retriedAt).toBe("number");
 
-      // Manually promote delayed job early
-      await redis.zadd(`${queue.keyPrefix}:delayed`, Date.now() - 1000, JSON.stringify({ id: jobId }));
+      // Pause consumption before manually promoting so we can observe 'waiting' state cleanly
+      await queue.pause();
+      await redis.zadd(`${queue.keyPrefix}:delayed`, Date.now() - 1000, jobId);
       await queue.promoteDelayedJobs();
 
       const promotedJob = await queue.getJob(jobId);
@@ -229,9 +230,8 @@ describe("Job State & Progress Tracking", () => {
       // Transition to active
       await queue.jobStateManager.transitionToActive(jobId, 0);
 
-      // Push raw job into active queue and set an expired lock
-      const rawJob = JSON.stringify({ id: jobId, data: { task: "stall_test" } });
-      await redis.rpush(`${queue.keyPrefix}:active`, rawJob);
+      // Push job ID into active queue and set an expired lock
+      await redis.rpush(`${queue.keyPrefix}:active`, jobId);
       await redis.zadd(`${queue.keyPrefix}:locks`, Date.now() - 1000, jobId);
 
       // Trigger stalled recovery

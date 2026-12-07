@@ -32,7 +32,7 @@ Traditional in-memory or Redis `BLPOP` queues suffer from critical limitations i
 3. **Socket Bottlenecks**: Creating a separate Redis socket per concurrent worker thread quickly exhausts Redis connection limits.
 4. **Stale Execution (Split-Brain)**: Delayed or paused workers can wake up and release or overwrite locks belonging to successor workers.
 
-`ResilientQueue` addresses these challenges with zero heavy frameworks, relying solely on `ioredis` and atomic Redis primitives (Lua scripts, `BLMOVE`, and Sorted Sets).
+`ResilientQueue` addresses these challenges with zero heavy frameworks, relying solely on `ioredis`, Node.js built-in `node:crypto`, and atomic Redis primitives (cached `EVALSHA` Lua scripts via `defineCommand`, `BLMOVE`, ID-referenced lists/sorted sets, and Pub/Sub control channels).
 
 ---
 
@@ -79,13 +79,14 @@ flowchart TD
 
 Redis commands are executed sequentially per connection socket. A connection executing a blocking command (such as `BLMOVE` or `BRPOPLPUSH`) is held open by the Redis server until a job is pushed or the timeout expires.
 
-Because a blocked socket cannot execute other commands, `ResilientQueue` establishes two separate Redis connections:
+Because a blocked socket cannot execute other commands (and a subscribed socket cannot run regular commands), `ResilientQueue` separates connections by role:
 
 ```mermaid
 graph LR
     subgraph ResilientQueue Instance
-        ProducerConn[Producer Connection\nNon-blocking Writes & Admin]
+        ProducerConn[Producer Connection\nNon-blocking Writes, EVALSHA & PUBLISH]
         ConsumerConn[Consumer Connection\nDedicated Blocking Reads]
+        SubConn[Subscriber Connection\nControl Pub/Sub Channel]
     end
 
     subgraph Redis Server
@@ -94,17 +95,22 @@ graph LR
         Locks[(rq:locks)]
         Delayed[(rq:delayed)]
         DLQ[(rq:dlq)]
+        JobHash[(rq:job:id)]
+        ControlCh((rq:control))
     end
 
-    ProducerConn -->|RPUSH, SET, ZADD, Lua| MainQ
-    ProducerConn -->|ZADD, ZREM, Lua| Delayed
+    ProducerConn -->|EVALSHA, HSET, ZADD, PUBLISH| MainQ
+    ProducerConn -->|EVALSHA, ZADD| Delayed
     ProducerConn -->|RPUSH| DLQ
-    ProducerConn -->|Heartbeat ZADD, eval| Locks
+    ProducerConn -->|Heartbeat EVALSHA| Locks
+    ProducerConn -->|HGETALL, HSET| JobHash
     ConsumerConn -->|BLMOVE 1s| ActiveQ
+    ControlCh -->|pause / resume / delayed| SubConn
 ```
 
-1. **Producer Connection**: Reserved for immediate commands (`RPUSH`, `SET`, `ZADD`, `eval`, heartbeats, DLQ routing).
+1. **Producer Connection**: Reserved for immediate commands (`EVALSHA` Lua scripts, `HGETALL`, `HSET`, `ZADD`, `PUBLISH`, heartbeats, DLQ routing).
 2. **Consumer Connection**: Exclusively reserved for blocking reads (`BLMOVE` / `BRPOPLPUSH`).
+3. **Subscriber Connection** *(created when `process()` starts)*: Subscribes to `<keyPrefix>:control` for instant distributed `pause`/`resume` notifications and early adaptive delayed-scheduler wakeups, eliminating per-job `GET rq:paused` round-trips and idle polling.
 
 This guarantees that enqueuing new jobs, heartbeating active locks, and promoting retries are never blocked by an idle consumer waiting for work.
 
@@ -170,14 +176,13 @@ A background scheduler periodically runs the `recoverStalledJobs` Lua script:
 2. Matches each expired ID to an entry in `rq:active`.
 3. Atomically removes the job from `rq:active`, cleans up its expired lock and token, and either re-queues it into `rq:main` or routes it to `rq:dlq`.
 
-### Preserving Pristine Raw Payloads
+### ID-Referenced Storage & Pristine Payloads
 
-Many Redis Lua scripts decode and re-encode JSON payloads using Lua's `cjson` module. However, `cjson.decode` and `cjson.encode` mutate empty JSON arrays (`[]`) into empty objects (`{}`), corrupting typed data.
-
-`ResilientQueue` avoids this corruption:
-- The recovery Lua script moves the **original raw string** directly between `rq:active`, `rq:main`, and `rq:dlq` without re-encoding the payload.
-- Recovery metadata (`stalledCount`, `lastStalledAt`, `attempt`) is stored externally in a separate Redis Hash (`rq:stalled_meta`).
-- When a worker picks up a recovered job, it merges the metadata into the job object in Node.js.
+`ResilientQueue` stores job payloads and metadata once in `<keyPrefix>:job:<id>` (Redis Hash). The `<keyPrefix>:main`, `<keyPrefix>:active`, `<keyPrefix>:delayed`, and `<keyPrefix>:dlq` structures store **only the `jobId` string** rather than duplicating serialized JSON payloads:
+- Cuts Redis memory usage roughly in half and eliminates `cjson.decode` loops inside Redis's single-threaded Lua engine.
+- Enables single-round-trip atomic `enqueue()` (creating the hash and pushing the ID in one `EVALSHA` Lua call, leaving zero orphan hashes on idempotent duplicates or errors).
+- Keeps `retryDLQJob` and `recoverStalledJobs` fast and corruption-free without `cjson` array-mutation bugs (`[]` -> `{}`).
+- All Lua scripts register once via `ioredis` `defineCommand` (`EVALSHA` with `NOSCRIPT` fallback) and explicitly declare every accessed Redis key in `KEYS` for full Redis Cluster and Redis 7 ACL compliance.
 
 ### Poison Pill Protection
 
@@ -190,10 +195,10 @@ If a corrupted job causes workers to crash repeatedly, the recovery scheduler tr
 When a handler throws a `RetryableError` and retry attempts remain:
 1. The retry delay is computed using exponential backoff:
    $$\text{delay} = \text{baseDelay} \times 2^{\text{attempt}}$$
-2. The job is persisted into a Redis Sorted Set (`rq:delayed`) where the **score is the execution timestamp** (`Date.now() + delay`).
-3. An active worker promotion scheduler periodically executes an atomic Lua script:
-   - Queries `rq:delayed` for entries with score $\le \text{Date.now()}$.
-   - Atomically removes due entries (`ZREM`) and pushes them to `rq:main` (`RPUSH`).
+2. The job ID is persisted into a Redis Sorted Set (`rq:delayed`) where the **score is the execution timestamp** (`Date.now() + delay`), and its hash state in `rq:job:<id>` is updated to `"delayed"` atomically.
+3. An adaptive promotion scheduler runs `promoteDueRetriesWithMeta()` via `EVALSHA`:
+   - Atomically promotes due IDs (`ZRANGEBYSCORE ...` -> `ZREM` + `RPUSH`) and returns the score of the next scheduled item (`ZRANGE 0 0 WITHSCORES`).
+   - Sleeps until `min(nextScore - now, maxDelayedPollInterval)` (default 5s cap) instead of busy-polling every 100ms, waking early via `<keyPrefix>:control` Pub/Sub only when an earlier delayed job is enqueued.
 
 Because retries are stored directly in Redis rather than in-memory Node.js timers, scheduled retries survive process reboots and redeployments.
 
