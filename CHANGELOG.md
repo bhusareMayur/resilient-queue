@@ -7,15 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [2.3.0] - 2026-12-07
+
+### Added
+- **Declarative Retry Delays (`delays`)**: Added Redis-serializable per-attempt delay schedules (`delays: number[]`) for distributed-safe per-job backoff configuration across worker restarts and multiple processes.
+- **Timeout Grace Period (`timeoutGracePeriod`)**: Added configurable cooperative cleanup grace period on job timeout (default `Math.min(5000, lockDuration)`), preventing hung handlers from holding worker concurrency slots for the full `lockDuration`.
+- **Redis Cluster Auto Hash-Tag Guard (`autoHashTag`)**: Added cluster mode detection in `RedisClient` that automatically wraps untagged `keyPrefix` values as `{keyPrefix}` (`autoHashTag: true` by default) or emits a `RESILIENT_QUEUE_CLUSTER_HASHTAG` warning when disabled.
+- **Adaptive Delayed Scheduler (`maxDelayedPollInterval`)**: Added Pub/Sub early wakeups on `<keyPrefix>:control` and adaptive sleep bounded by `maxDelayedPollInterval` (default `5000` ms) using the next scheduled ZSET timestamp (`ZRANGE 0 0 WITHSCORES`).
 
 ### Changed
-- **Zero `uuid` Runtime Dependency**: Replaced `uuid` with Node.js built-in `node:crypto` (`randomUUID()`), leaving `ioredis` as the sole runtime dependency.
-- **Cached Lua Script Execution (`EVALSHA`)**: Registered all Lua scripts once via `ioredis` `defineCommand` (with `eval` fallback for minimal mocks), eliminating repeated script payload transfers and Lua re-parsing.
+- **Zero `uuid` Runtime Dependency**: Replaced `uuid` with Node.js built-in `node:crypto` (`randomUUID()`), leaving `ioredis` as the sole runtime dependency (requires Node.js 18+).
+- **Cached Lua Script Execution (`EVALSHA`)**: Registered all 20 Lua scripts once via `ioredis` `defineCommand` (with `eval` fallback for minimal mocks), eliminating repeated script payload transfers and Lua re-parsing.
 - **ID-Referenced Queues & Single-Round-Trip `enqueue()`**: Switched `main`, `delayed`, `active`, and `dlq` lists/sorted sets to store `jobId` references while keeping job payloads once in `<keyPrefix>:job:<id>`. Eliminated `RESET_JOB_LUA` and `cjson.decode` loops in Lua, cut Redis memory usage roughly in half, and made `enqueue()` / `enqueueMany()` atomic single-round-trip operations with zero orphan hashes.
-- **Pub/Sub Control Channel & Adaptive Delayed Scheduler**: Eliminated per-job `GET <keyPrefix>:paused` round-trips and idle 100ms delayed polling. Workers now subscribe to `<keyPrefix>:control` for instant pause/resume wakeups and adaptive delayed scheduling (`maxDelayedPollInterval`, default `5000`ms) with early Pub/Sub wakeups.
-- **Strict Redis Cluster Key Declaration & Hash-Tag Guard**: Removed all dynamic key construction (`.. ':job:' ..`) inside Lua so every accessed key is explicitly declared in `KEYS`. Added automatic cluster detection in `RedisClient` with default `{keyPrefix}` hash-tag wrapping (`autoHashTag: true`).
-- **Backoff & Timeout Hardening**: Fixed `customJobBackoffFns` leaks on `removeDLQJob()`, `purgeDLQ()`, and idempotent duplicates; added distributed-safe declarative `delays` schedules; and added configurable `timeoutGracePeriod` (default `Math.min(5000, lockDuration)`) to prevent hung handlers from starving concurrency slots.
+- **Pub/Sub Pause/Resume Control Channel**: Replaced per-job `GET <keyPrefix>:paused` round-trips and 50ms resume polling with `<keyPrefix>:control` Pub/Sub notifications and an initial startup sync.
+- **Strict Redis Cluster Key Declaration**: Removed all dynamic key construction (`.. ':job:' ..`) inside Lua so every accessed key is explicitly declared in `KEYS`.
+
+### Fixed
+- **In-Memory Custom Backoff Cleanup**: Fixed `customJobBackoffFns` leaks on `removeDLQJob()`, `purgeDLQ()`, and idempotent duplicate rejections in `enqueue()` / `enqueueMany()`, and cleared timeout grace timers cleanly on settlement.
 
 ---
 
